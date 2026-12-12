@@ -166,6 +166,19 @@ The worker **never** sends mail. Sending is always a manual click.
 
 Edit `search_plan.json` by hand anytime, then use `--reuse-plan`.
 
+## Test email drafting with a scraped lead
+
+With Ollama running, your profile saved, and CVs in `docs/`, draft one email
+without running classification/review or changing the database:
+
+```bash
+python tests/test_ollama.py --draft-only
+```
+
+By default, this uses a lead already in `leads.db`; select a specific lead with
+`--lead-id <id>`. The script reports the generated draft and its deterministic
+pre-filter result.
+
 ---
 
 ## Project layout

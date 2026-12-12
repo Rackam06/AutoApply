@@ -4,6 +4,7 @@ Diagnose Ollama connectivity and time the real drafting pipeline.
 
 Usage:
     python test_ollama.py                  # ping + classify/draft/review on a DB lead
+    python test_ollama.py --draft-only     # draft one email from a DB lead without classify/review
     python test_ollama.py --lead-id 6      # specific lead
     python test_ollama.py --ping-only      # health check only
     python test_ollama.py --model ministral-3:3b
@@ -17,6 +18,8 @@ import os
 import sys
 import time
 from typing import Any, Optional
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import requests
 from dotenv import load_dotenv
@@ -33,7 +36,7 @@ def _host() -> str:
 
 
 def _model(override: Optional[str] = None) -> str:
-    return override or os.getenv("OLLAMA_MODEL", "gemma3:4b-it-qat")
+    return override or os.getenv("OLLAMA_MODEL", "gemma4:e4b")
 
 
 def check_stuck_runner() -> None:
@@ -57,7 +60,7 @@ def check_stuck_runner() -> None:
                     "  A previous timed-out request may still be generating and will\n"
                     "  block new ones. Clear it with:\n"
                     "    curl -s http://localhost:11434/api/generate "
-                    "-d '{\"model\":\"gemma3:4b-it-qat\",\"keep_alive\":0}'\n"
+                    "-d '{\"model\":\"gemma4:e4b\",\"keep_alive\":0}'\n"
                     "  or: sudo systemctl restart ollama\n"
                 )
     except Exception:
@@ -252,10 +255,44 @@ def run_pipeline(lead: dict, field: str, app_type: str) -> None:
         print(f"FAIL in {time.time()-t0:.1f}s → {exc}")
 
 
+def run_draft_only(lead: dict, field: str, app_type: str) -> None:
+    """Draft one email from the saved profile/CVs and a real database lead."""
+    profile = db.get_profile()
+    cv = build_cv_text_for_llm(profile)
+    print("\n=== Draft-only context ===")
+    print(f"profile:           {db.profile_full_name(profile) or '(name not set)'}")
+    print(f"bio chars:         {len(profile.get('bio') or '')}")
+    print(f"CV text chars:     {len(cv)}")
+    print(f"lead id:           {lead.get('id')}")
+    print(f"company:           {lead.get('company')}")
+    print(f"contact email:     {lead.get('email')}")
+    print(f"page context chars:{len(lead.get('page_context') or '')}")
+    print(f"target field:      {field}")
+    print(f"application type:  {app_type}")
+
+    draft = llm.draft_email(profile, lead, field, app_type)
+    reject = llm.pre_filter_draft(
+        draft["subject"],
+        draft["body"],
+        lead.get("company", ""),
+        full_name=db.profile_full_name(profile),
+        phone=profile.get("phone") or "",
+    )
+    print("\n=== Draft ===")
+    print(f"subject: {draft['subject']}")
+    print(f"body ({llm.word_count(draft['body'])} words):\n{draft['body']}")
+    print(f"\npre-filter: {'PASS' if reject is None else 'REJECT: ' + reject}")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Test Ollama for AutoApply drafting")
     parser.add_argument("--lead-id", type=int, default=None, help="Use this lead id from leads.db")
     parser.add_argument("--ping-only", action="store_true", help="Only check server + tiny JSON")
+    parser.add_argument(
+        "--draft-only",
+        action="store_true",
+        help="Draft one email from a real database lead; skip classification and review",
+    )
     parser.add_argument("--model", default=None, help="Override OLLAMA_MODEL for this run")
     parser.add_argument("--field", default="Data Science")
     parser.add_argument("--type", default="Full-time job", dest="app_type")
@@ -292,8 +329,17 @@ def main() -> None:
         print("\nPing-only done.")
         return
 
-    lead = pick_lead(args.lead_id) or sample_lead()
+    lead = pick_lead(args.lead_id)
+    if args.draft_only and lead is None:
+        print("\nDraft-only needs a lead in leads.db. Scrape a lead first or pass a valid --lead-id.")
+        sys.exit(1)
+    lead = lead or sample_lead()
     print(f"\nUsing lead id={lead.get('id')} company={lead.get('company')!r}")
+
+    if args.draft_only:
+        run_draft_only(lead, args.field, args.app_type)
+        print("\nDone.")
+        return
 
     if args.raw_bench:
         system = 'Respond JSON only: {"quality":"personal"|"generic"|"invalid","reason":"..."}'
