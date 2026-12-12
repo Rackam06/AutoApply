@@ -137,8 +137,9 @@ python outreach_worker.py --plan-only
 # Reuse the last plan without calling the LLM again
 python outreach_worker.py --reuse-plan
 
-# Manual override (old style)
-python outreach_worker.py --field "Data Science" --type "Full-time job" --remote
+# Manual override — field + city (company discovery, no job boards)
+python outreach_worker.py --field "IT" --city "Montreal"
+python outreach_worker.py --field "FinTech" --city "Paris" --type "Spontaneous application"
 ```
 
 Stop with **Ctrl+C** — you get a run summary. Logs go to stdout and `worker.log`.
@@ -190,12 +191,14 @@ Edit `search_plan.json` by hand anytime, then use `--reuse-plan`.
 ```text
 python outreach_worker.py [options]
 
-  (no --field/--type)     Build a search plan from your profile, then scrape
+  (no --field)            Build a company-discovery plan from your profile, then scrape
   --plan-only             Generate/print plan and exit
   --reuse-plan            Use search_plan.json instead of regenerating
-  --field / --type        Manual single-angle mode (both required together)
-  --location              Location string (manual mode)
-  --remote                Add remote bias (manual mode)
+  --field                 Field / domain to find companies in (e.g. "IT", "FinTech")
+  --city                  City to find companies in (e.g. "Montreal", "Paris")
+  --location              Alias for --city (kept for backward compatibility)
+  --type                  Application type (default: Spontaneous application)
+  --remote                Include remote (manual mode)
   --searches-per-cycle N  Angles per cycle (default 1; rotates through plan)
   --cycle-interval SEC    Sleep between cycles (default 900)
   --min-score N           Skip leads below this score (default 40)

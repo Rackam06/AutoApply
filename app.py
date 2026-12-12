@@ -27,7 +27,7 @@ from cv_utils import (
 )
 from scraper import (
     APP_TYPE_TERMS,
-    build_search_queries,
+    build_company_discovery_queries,
     classify_email,
     domain_to_company_name,
     is_bad_company_name,
@@ -73,7 +73,7 @@ DAILY_EMAIL_CAP = int(os.getenv("DAILY_EMAIL_CAP", "50"))
 
 READY_COLUMNS = [
     "Select", "Company", "Website", "Email", "Email Type", "Score", "Country",
-    "Draft Subject", "Draft Body", "Status",
+    "Date Added", "Draft Subject", "Draft Body", "Status",
 ]
 
 db.migrate_csv_if_needed()
@@ -358,33 +358,36 @@ if profile.get("updated_at"):
 
 with st.expander("🔍 Auto-Scrape Leads from Web", expanded=False):
     st.info(
-        "Fill in your **field** and **application type** — the bot builds targeted searches for you. "
+        "Enter your **field / domain** and a **city** — the bot searches for real company "
+        "websites (not job boards) in that field, then scrapes their contact/team pages for "
+        "personal emails you can actually talk to. "
         "Scores **≥ 60** = high quality · **≥ 40** = worth reviewing · **< 40** = speculative. "
         "For unattended drafting, use `python outreach_worker.py` instead."
     )
 
     row1_c1, row1_c2 = st.columns([2, 1])
-    job_field = row1_c1.text_input(
-        "Your field / role",
-        "Data Science",
-        placeholder="e.g. Data Science, FinTech, Machine Learning",
+    field = row1_c1.text_input(
+        "Field / domain",
+        "",
+        placeholder="e.g. IT, FinTech, Machine Learning, Biotech",
+        help="The industry/field companies work in — we look for companies in this field, not job titles.",
     )
-    app_type = row1_c2.selectbox("Application type", list(APP_TYPE_TERMS.keys()))
+    app_type = row1_c2.selectbox("Application type", list(APP_TYPE_TERMS.keys()), index=2)
 
     row2_c1, row2_c2, row2_c3 = st.columns([2, 2, 1])
-    location = row2_c1.text_input("Location (optional)", "", placeholder="e.g. Paris, France")
-    remote = row2_c2.checkbox("Include remote / worldwide companies", value=True)
+    city = row2_c1.text_input("City", "", placeholder="e.g. Montreal, Paris, Toronto")
+    remote = row2_c2.checkbox("Include remote / worldwide companies", value=False)
     max_results = row2_c3.number_input("Max URLs", min_value=5, max_value=40, value=10, step=5)
 
     debug_mode = st.checkbox("Show debug logs")
 
-    preview_queries = build_search_queries(job_field, app_type, location, remote)
+    preview_queries = build_company_discovery_queries(field, city)
     if preview_queries:
-        st.caption("**Searches that will run:**")
+        st.caption("**Searches that will run (company discovery):**")
         for pq in preview_queries:
             st.code(pq, language=None)
 
-    start_btn = st.button("🚀 Start Scraping", type="primary", disabled=not job_field.strip())
+    start_btn = st.button("🚀 Start Scraping", type="primary", disabled=not field.strip())
 
 if start_btn:
     log_lines: List[str] = []
@@ -396,13 +399,13 @@ if start_btn:
         if debug_mode:
             log_box.text("\n".join(log_lines[-40:]))
 
-    region = "fr-fr" if location and any(
-        w in location.lower() for w in ["paris", "france", "lyon", "marseille", "français", "fr "]
+    region = "fr-fr" if city and any(
+        w in city.lower() for w in ["paris", "france", "lyon", "marseille", "français", "fr "]
     ) else "wt-wt"
-    queries = build_search_queries(job_field, app_type, location, remote)
+    queries = build_company_discovery_queries(field, city)
 
     with status_box as s:
-        s.write(f"🔍 **Field:** {job_field} · **Type:** {app_type} · **Region:** {region}")
+        s.write(f"🔍 **Field:** {field} · **City:** {city or '(any)'} · **Type:** {app_type} · **Region:** {region}")
         found_leads = search_and_scrape(queries, max_results=max_results, region=region, debug_fn=ui_log)
         s.update(label=f"✅ Scraping done – {len(found_leads)} lead(s) found", state="complete", expanded=False)
 
@@ -493,10 +496,11 @@ else:
             "Status": st.column_config.TextColumn("Status", disabled=True),
             "Website": st.column_config.TextColumn("Website", disabled=True),
             "Email Type": st.column_config.TextColumn("Email Type", disabled=True),
+            "Date Added": st.column_config.TextColumn("Date Added", disabled=True),
             "Draft Subject": st.column_config.TextColumn("Draft Subject"),
             "Draft Body": st.column_config.TextColumn("Draft Body", width="large"),
         },
-        disabled=["Status", "Website", "Email Type", "Score", "Country"],
+        disabled=["Status", "Website", "Email Type", "Score", "Country", "Date Added"],
         hide_index=True,
         width="stretch",
         key="ready_editor",
@@ -524,6 +528,7 @@ with st.expander(f"🚩 Flagged ({len(flagged_leads)})", expanded=len(flagged_le
                 "Company": lead.get("company", ""),
                 "Email": lead.get("email", ""),
                 "Score": lead.get("score", 0),
+                "Date Added": (lead.get("created_at") or "")[:10],
                 "Review Notes": lead.get("self_review_notes") or "",
                 "Draft Subject": lead.get("draft_subject") or "",
                 "Draft Body": (lead.get("draft_body") or "")[:200] + "…"
@@ -544,6 +549,7 @@ if all_leads:
             "Email Type": lead.get("email_type"),
             "Score": lead.get("score"),
             "Country": lead.get("country"),
+            "Date Added": (lead.get("created_at") or "")[:10],
             "Draft Status": lead.get("draft_status"),
             "Draft Subject": lead.get("draft_subject"),
             "Draft Body": lead.get("draft_body"),

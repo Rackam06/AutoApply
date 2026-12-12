@@ -360,6 +360,48 @@ def build_search_queries(
     return unique[:8]
 
 
+def build_company_discovery_queries(field: str, city: str = "") -> List[str]:
+    """
+    Build queries that surface real company websites for a field/domain in a
+    city — NOT job boards. The goal is direct outreach: find companies whose
+    domain works on the field, then scrape their contact/team pages for
+    personal emails (firstname.lastname@company.com) we can actually talk to.
+
+    Example: field="IT", city="Montreal" → "IT companies Montreal",
+    "IT firms Montreal", "IT Montreal contact", ...
+    """
+    field = field.strip()
+    if not field:
+        return []
+    city = city.strip()
+    loc = f" {city}" if city else ""
+
+    queries: List[str] = [
+        f"{field} companies{loc}",
+        f"{field} firms{loc}",
+        f"{field} agency{loc}",
+        f"{field} studio{loc}",
+        f"{field} company{loc} contact email",
+        f"top {field} companies{loc}",
+        f"best {field} companies{loc}",
+    ]
+    if city:
+        queries += [
+            f"{field} {city} contact",
+            f"{field} {city} entreprise",
+            f"entreprise {field} {city}",
+        ]
+
+    seen: set = set()
+    unique: List[str] = []
+    for q in queries:
+        q_norm = " ".join(q.split())
+        if q_norm not in seen:
+            seen.add(q_norm)
+            unique.append(q_norm)
+    return unique[:8]
+
+
 def get_country(url: str) -> str:
     netloc = urlparse(url).netloc.lower()
     for tld, country in TLD_COUNTRY_MAP.items():
@@ -395,16 +437,16 @@ def score_email(email: str, source_page: str = "", from_mailto: bool = False) ->
     else:
         score += 20
 
-    if any(local.startswith(p) for p in JOBS_PREFIXES):
-        score += 30
+    if re.match(r"^[a-z]{2,}[._\-][a-z]{2,}$", local):
+        score += 35
     elif any(local.startswith(p) for p in CONTACT_PREFIXES):
         score += 20
     elif any(local.startswith(p) for p in MEDIUM_PREFIXES):
-        score += 8
+        score += 5
+    elif any(local.startswith(p) for p in JOBS_PREFIXES):
+        score -= 20
     elif any(local.startswith(p) for p in JUNK_EMAIL_PREFIXES):
         score -= 25
-    elif re.match(r"^[a-z]{2,}[._\-][a-z]{2,}$", local):
-        score += 12
 
     if from_mailto:
         score += 8

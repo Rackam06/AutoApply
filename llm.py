@@ -403,30 +403,30 @@ def suggest_search_plan(profile: Dict[str, str]) -> Dict[str, Any]:
 
     system = (
         "You are a career search strategist. Given an applicant bio and CV highlights, "
-        "propose a diversified set of job SEARCH ANGLES — not just the obvious title. "
-        "People who only search 'Data Science' compete with everyone; niche or adjacent "
-        "titles that match real projects often convert better.\n\n"
+        "propose a diversified set of COMPANY-DISCOVERY ANGLES for direct email outreach. "
+        "We do NOT search job boards (LinkedIn, Indeed) — we want real company websites "
+        "whose domain works on the field, then we crawl their contact/team pages for "
+        "personal emails we can actually talk to.\n\n"
         "Respond with JSON only:\n"
         "{\n"
         '  "summary": "1-2 sentence overview of this candidates positioning",\n'
         '  "searches": [\n'
         "    {\n"
-        '      "field": "short search phrase used in job boards (2-5 words)",\n'
+        '      "field": "domain/industry phrase (2-4 words, e.g. FinTech, Artificial Intelligence, Biotech, Cybersecurity)",\n'
         '      "app_type": "Internship" | "Full-time job" | "Spontaneous application",\n'
-        '      "location": "" or city/country if strongly implied,\n'
+        '      "location": "" or city if strongly implied (e.g. Montreal, Paris, Toronto),\n'
         '      "remote": true|false,\n'
-        '      "why": "one sentence tying this angle to their experience"\n'
+        '      "why": "one sentence tying this field+city angle to their experience"\n'
         "    }\n"
         "  ]\n"
         "}\n\n"
         "Rules:\n"
         "- Return 4 to 6 searches, ranked best-first.\n"
-        "- Diversify: mix core title, adjacent titles, domain angles (e.g. FinTech), "
-        "and skill-based angles (e.g. Python developer, LLM engineer).\n"
-        "- field must be a concrete searchable phrase employers actually post "
-        "(e.g. 'Machine Learning Engineer', not 'someone who likes AI').\n"
-        "- Prefer Full-time job unless bio clearly seeks internship/stage.\n"
-        "- Set remote=true when they want remote or are location-flexible.\n"
+        "- field is the DOMAIN/INDUSTRY, not a job title (e.g. 'FinTech', not 'Quantitative Analyst').\n"
+        "- location is a city when the profile implies one; we will find companies in that city.\n"
+        "- Diversify across industries and cities where their background applies.\n"
+        "- Prefer Spontaneous application (we email companies directly, not posted roles).\n"
+        "- Set remote=true only when they are clearly location-flexible.\n"
         "- Do not invent employers or degrees not in the profile."
     )
     user = (

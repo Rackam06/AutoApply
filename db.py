@@ -389,6 +389,7 @@ def leads_to_dataframe_rows(leads: List[Dict[str, Any]]) -> List[Dict[str, Any]]
             "Email Type": lead.get("email_type") or "",
             "Score": int(lead.get("score") or 0),
             "Country": lead.get("country") or "",
+            "Date Added": (lead.get("created_at") or "")[:10],
             "Status": display_status,
             "Draft Subject": lead.get("draft_subject") or "",
             "Draft Body": lead.get("draft_body") or "",

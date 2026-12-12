@@ -33,7 +33,11 @@ from dotenv import load_dotenv
 import db
 import llm
 from cv_utils import build_cv_text_for_llm, cv_file_status, resolve_cv_paths
-from scraper import build_search_queries, normalize_domain, search_and_scrape
+from scraper import (
+    build_company_discovery_queries,
+    normalize_domain,
+    search_and_scrape,
+)
 
 load_dotenv()
 
@@ -232,8 +236,8 @@ def format_plan(plan: Dict[str, Any]) -> str:
 def build_searches_from_args(args: argparse.Namespace) -> List[Dict[str, Any]]:
     return [{
         "field": args.field.strip(),
-        "app_type": args.type,
-        "location": (args.location or "").strip(),
+        "app_type": args.type or "Spontaneous application",
+        "location": (args.city or args.location or "").strip(),
         "remote": bool(args.remote),
         "why": "Manual CLI override",
     }]
@@ -294,7 +298,8 @@ def run_one_search(
         field, app_type, location or "(any)", remote,
     )
     region = region_for_location(location)
-    queries = build_search_queries(field, app_type, location, remote)
+    # Company discovery: find real company websites (field + city), not job boards.
+    queries = build_company_discovery_queries(field, location)
 
     def log_fn(msg: str) -> None:
         logger.debug(msg)
@@ -443,15 +448,25 @@ def main() -> None:
     parser.add_argument(
         "--field",
         default=None,
-        help='Optional override, e.g. "Data Science". If omitted, LLM plans searches from profile.',
+        help='Field / domain to search for companies in, e.g. "IT", "FinTech", "Machine Learning". '
+        'If omitted, the LLM plans company-discovery searches from your profile.',
+    )
+    parser.add_argument(
+        "--city",
+        default=None,
+        help='City to find companies in, e.g. "Montreal", "Paris", "Toronto".',
+    )
+    parser.add_argument(
+        "--location",
+        default="",
+        help="Alias for --city (kept for backward compatibility).",
     )
     parser.add_argument(
         "--type",
         default=None,
         choices=["Internship", "Full-time job", "Spontaneous application"],
-        help="Optional application-type override (requires --field)",
+        help="Application type for the outreach draft (default: Spontaneous application).",
     )
-    parser.add_argument("--location", default="", help="Optional location filter (manual mode)")
     parser.add_argument("--remote", action="store_true", help="Include remote (manual mode)")
     parser.add_argument(
         "--plan-only",
@@ -489,8 +504,8 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    if (args.field and not args.type) or (args.type and not args.field):
-        parser.error("Use both --field and --type together, or neither for auto-planning.")
+    if args.type and not args.field:
+        parser.error("--type requires --field.")
 
     run_worker(args)
 
