@@ -177,7 +177,10 @@ python tests/test_ollama.py --draft-only
 
 By default, this uses a lead already in `leads.db`; select a specific lead with
 `--lead-id <id>`. The script reports the generated draft and its deterministic
-pre-filter result.
+pre-filter result. To experiment with prompts, edit `DRAFT_SYSTEM_PROMPT`,
+`DRAFT_NAME_BLOCK_TEMPLATE`, and `DRAFT_USER_PROMPT_TEMPLATE` near the top of
+`tests/test_ollama.py`. They mirror the system, name-block, and user-context
+sections in `llm.py`; changes are used by the diagnostic script only.
 
 ---
 

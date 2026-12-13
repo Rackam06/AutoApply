@@ -17,6 +17,7 @@ import json
 import os
 import sys
 import time
+from string import Template
 from typing import Any, Optional
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -29,6 +30,42 @@ load_dotenv()
 import db
 import llm
 from cv_utils import build_cv_text_for_llm
+
+
+# Edit these prompts to experiment in this diagnostic script before changing llm.py.
+DRAFT_SYSTEM_PROMPT = (
+    "You write concise, professional job-application emails. "
+    'Start with "Dear [Company] team,".'
+    'Respond with JSON only: {"subject": "...", "body": "..."}. '
+    "Rules: 80-180 words in body; one clear ask matching the application type; "
+    "mention the company by its real name; use only facts from page_context and profile; "
+    "no placeholders like [Company]; professional but human tone; plain text, no markdown. "
+    "End with a signature block using the EXACT name and phone provided "
+    "(phone on the line after the name). Never invent or approximate the name spelling."
+)
+DRAFT_NAME_BLOCK_TEMPLATE = """Applicant name (spell EXACTLY like this everywhere, including signature): $full_name
+First name: $first_name
+Last name: $last_name
+Phone (MUST appear in the signature, exact digits): $phone
+Website: $website
+LinkedIn: $linkedin
+Required signature block to end the email with:
+$signature
+
+"""
+DRAFT_USER_PROMPT_TEMPLATE = """Applicant bio:
+$bio
+
+CV highlights:
+$cv
+
+Target field: $field
+Application type: $app_type
+Company: $company
+Contact email: $email
+Country: $country
+Page context (only source for company-specific claims):
+$page_context"""
 
 
 def _host() -> str:
@@ -187,6 +224,41 @@ def sample_lead() -> dict:
     }
 
 
+def draft_email_with_test_prompts(
+    profile: dict, lead: dict, field: str, app_type: str
+) -> dict:
+    """Draft with locally editable prompts while reusing the production Ollama client."""
+    full_name = db.profile_full_name(profile)
+    name_block = Template(DRAFT_NAME_BLOCK_TEMPLATE).substitute(
+        full_name=full_name or "(not set)",
+        first_name=(profile.get("first_name") or "").strip() or "(not set)",
+        last_name=(profile.get("last_name") or "").strip() or "(not set)",
+        phone=(profile.get("phone") or "").strip() or "(not set)",
+        website=(profile.get("website") or "").strip() or "(optional)",
+        linkedin=(profile.get("linkedin") or "").strip() or "(optional)",
+        signature=db.profile_signature_block(profile) or "(name + phone)",
+    )
+    user_prompt = name_block + Template(DRAFT_USER_PROMPT_TEMPLATE).substitute(
+        bio=(profile.get("bio") or "")[: llm.BIO_CHARS],
+        cv=build_cv_text_for_llm(profile)[: llm.CV_CHARS],
+        field=field,
+        app_type=app_type,
+        company=lead.get("company") or "",
+        email=lead.get("email") or "",
+        country=lead.get("country") or "",
+        page_context=(lead.get("page_context") or "")[: llm.PAGE_CHARS],
+    )
+    result = llm._chat_json(
+        DRAFT_SYSTEM_PROMPT,
+        user_prompt,
+        num_predict=llm.DRAFT_NUM_PREDICT,
+        temperature=0.3,
+        label="test draft",
+    )
+    body = llm.ensure_signature(str(result.get("body", "")).strip(), profile)
+    return {"subject": str(result.get("subject", "")).strip(), "body": body}
+
+
 def run_pipeline(lead: dict, field: str, app_type: str) -> None:
     profile = db.get_profile()
     bio = profile.get("bio") or ""
@@ -222,10 +294,10 @@ def run_pipeline(lead: dict, field: str, app_type: str) -> None:
         print(f"FAIL in {time.time()-t0:.1f}s → {exc}")
         return
 
-    print("\n=== 2) llm.draft_email ===")
+    print("\n=== 2) test draft prompts ===")
     t0 = time.time()
     try:
-        draft = llm.draft_email(profile, lead, field, app_type)
+        draft = draft_email_with_test_prompts(profile, lead, field, app_type)
         print(f"OK in {time.time()-t0:.1f}s")
         print(f"subject: {draft.get('subject')}")
         print(f"body ({llm.word_count(draft.get('body',''))} words):\n{draft.get('body')}")
@@ -270,7 +342,7 @@ def run_draft_only(lead: dict, field: str, app_type: str) -> None:
     print(f"target field:      {field}")
     print(f"application type:  {app_type}")
 
-    draft = llm.draft_email(profile, lead, field, app_type)
+    draft = draft_email_with_test_prompts(profile, lead, field, app_type)
     reject = llm.pre_filter_draft(
         draft["subject"],
         draft["body"],
