@@ -7,6 +7,7 @@ import logging
 import os
 import re
 import time
+from dataclasses import dataclass
 from typing import Any, Dict, Optional, Tuple
 
 import requests
@@ -34,6 +35,76 @@ REVIEW_NUM_PREDICT = 400
 PLAN_NUM_PREDICT = 500
 PLAN_CV_CHARS = 1600
 
+TASK_GENERATION_DEFAULTS = {
+    "classify": (CLASSIFY_NUM_PREDICT, 0.2),
+    "draft": (DRAFT_NUM_PREDICT, 0.3),
+    "review": (REVIEW_NUM_PREDICT, 0.2),
+    "plan": (PLAN_NUM_PREDICT, 0.4),
+}
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    value = os.getenv(name)
+    if value is None:
+        return default
+    normalized = value.strip().lower()
+    if normalized in ("1", "true", "yes", "on"):
+        return True
+    if normalized in ("0", "false", "no", "off"):
+        return False
+    raise ValueError(f"{name} must be true or false, got {value!r}")
+
+
+def _env_positive_int(name: str, default: int) -> int:
+    raw_value = os.getenv(name, str(default))
+    try:
+        value = int(raw_value)
+    except ValueError as exc:
+        raise ValueError(f"{name} must be a positive integer, got {raw_value!r}") from exc
+    if value <= 0:
+        raise ValueError(f"{name} must be a positive integer, got {value}")
+    return value
+
+
+def _env_temperature(name: str, default: float) -> float:
+    raw_value = os.getenv(name, str(default))
+    try:
+        value = float(raw_value)
+    except ValueError as exc:
+        raise ValueError(f"{name} must be between 0 and 2, got {raw_value!r}") from exc
+    if not 0 <= value <= 2:
+        raise ValueError(f"{name} must be between 0 and 2, got {value}")
+    return value
+
+
+@dataclass(frozen=True)
+class OllamaTaskConfig:
+    model: str
+    think: bool
+    num_ctx: int
+    num_predict: int
+    temperature: float
+
+
+def _task_config(task: str) -> OllamaTaskConfig:
+    prefix = f"OLLAMA_{task.upper()}"
+    try:
+        default_num_predict, default_temperature = TASK_GENERATION_DEFAULTS[task]
+    except KeyError as exc:
+        raise ValueError(f"Unknown Ollama task: {task}") from exc
+    return OllamaTaskConfig(
+        model=os.getenv(f"{prefix}_MODEL", "").strip() or OLLAMA_MODEL,
+        think=_env_bool(f"{prefix}_THINK", False),
+        num_ctx=_env_positive_int(f"{prefix}_NUM_CTX", 2048),
+        num_predict=_env_positive_int(f"{prefix}_NUM_PREDICT", default_num_predict),
+        temperature=_env_temperature(f"{prefix}_TEMPERATURE", default_temperature),
+    )
+
+
+OLLAMA_TASK_CONFIG = {
+    task: _task_config(task) for task in ("classify", "draft", "review", "plan")
+}
+
 VALID_APP_TYPES = ("Internship", "Full-time job", "Spontaneous application")
 
 
@@ -60,8 +131,9 @@ def _chat_json(
     system: str,
     user: str,
     *,
-    num_predict: int,
-    temperature: float = 0.2,
+    task: str,
+    num_predict: Optional[int] = None,
+    temperature: Optional[float] = None,
     label: str = "chat",
 ) -> Dict[str, Any]:
     """
@@ -71,24 +143,27 @@ def _chat_json(
     Timing out and immediately retrying stacks a second job behind the still-
     running first one on CPU, which is what made the worker look "stuck".
 
-    think=false is required for thinking models (e.g. gemma4:e4b): otherwise
-    num_predict is spent on internal reasoning and content comes back empty.
+    The task selects its own model, reasoning mode, and context size.
     """
+    try:
+        config = OLLAMA_TASK_CONFIG[task]
+    except KeyError as exc:
+        raise ValueError(f"Unknown Ollama task: {task}") from exc
+
     payload = {
-        "model": OLLAMA_MODEL,
+        "model": config.model,
         "messages": [
             {"role": "system", "content": system},
             {"role": "user", "content": user},
         ],
         "stream": False,
         "format": "json",
-        "think": False,
+        "think": config.think,
         "keep_alive": "10m",
         "options": {
-            "temperature": temperature,
-            "num_predict": num_predict,
-            # Smaller context = faster prompt eval on CPU
-            "num_ctx": 2048,
+            "temperature": config.temperature if temperature is None else temperature,
+            "num_predict": config.num_predict if num_predict is None else num_predict,
+            "num_ctx": config.num_ctx,
         },
     }
     last_err: Optional[Exception] = None
@@ -104,11 +179,14 @@ def _chat_json(
             data = resp.json()
             message = data.get("message") or {}
             content = message.get("content") or ""
-            # Thinking models may still leak reasoning into a side field
             if not content and message.get("thinking"):
-                raise ValueError(
-                    "Ollama returned empty content (only thinking tokens). "
-                    "Ensure think=false is supported, or raise num_predict."
+                done_reason = data.get("done_reason") or "unknown"
+                raise RuntimeError(
+                    f"Ollama returned reasoning but no final content for {task} "
+                    f"(model={config.model}, done_reason={done_reason}, "
+                    f"num_predict={payload['options']['num_predict']}). "
+                    f"Increase OLLAMA_{task.upper()}_NUM_PREDICT or set "
+                    f"OLLAMA_{task.upper()}_THINK=false. The request was not retried."
                 )
             wall = time.time() - t0
             log.info(
@@ -243,7 +321,9 @@ def classify_contact(company: str, email: str, page_context: str) -> Dict[str, s
         f"Email: {email}\n"
         f"Page context:\n{(page_context or '')[:PAGE_CHARS]}"
     )
-    result = _chat_json(system, user, num_predict=CLASSIFY_NUM_PREDICT, label="classify")
+    result = _chat_json(
+        system, user, task="classify", label="classify"
+    )
     quality = str(result.get("quality", "generic")).lower()
     if quality not in ("personal", "generic", "invalid"):
         quality = "generic"
@@ -300,7 +380,10 @@ def draft_email(
         f"Page context (only source for company-specific claims):\n{page_context}"
     )
     result = _chat_json(
-        system, user, num_predict=DRAFT_NUM_PREDICT, temperature=0.3, label="draft"
+        system,
+        user,
+        task="draft",
+        label="draft",
     )
     body = ensure_signature(str(result.get("body", "")).strip(), profile)
     return {
@@ -317,7 +400,7 @@ def self_review(
     app_type: str,
 ) -> Dict[str, Any]:
     """
-    Judge AND fix a draft in one call.
+    Revise a draft and judge whether the final revised version passes.
     Returns pass, issues, and always-populated revised_subject/revised_body.
     """
     bio = (profile.get("bio") or "")[:BIO_CHARS]
@@ -331,21 +414,32 @@ def self_review(
         "You are a strict editor for job-application emails. "
         "Respond with JSON only:\n"
         "{\n"
-        '  "pass": true|false,\n'
         '  "issues": ["..."],\n'
         '  "revised_subject": "...",\n'
-        '  "revised_body": "..."\n'
+        '  "revised_body": "...",\n'
+        '  "pass": true|false\n'
         "}\n\n"
         "Rubric — the email must:\n"
         "1. Name the actual company correctly; no [Company] or template placeholders.\n"
         "2. Not invent specifics about the company beyond page_context.\n"
         "3. Be 80-180 words with one clear ask matching field/app_type.\n"
         "4. Sound professional but human, not templated.\n"
-        "5. Ground claims in the applicant profile — relevant background only.\n"
-        "6. Sign / refer to the applicant with the EXACT full name provided "
-        "(letter-for-letter). Fix any misspelling.\n"
-        "7. Signature must include the phone number on the line after the name "
-        "when a phone is provided — this is required for callback responses.\n\n"
+        "5. Ground claims in the applicant profile, relevant background only.\n"
+        "6. It's a spontaneous outreach email, not an application for a strict position.\n"
+        "7. Sign / refer to the applicant with the EXACT full name provided "
+        "8. (letter-for-letter). Fix any misspelling.\n"
+        "9. Signature must include the phone number on the line after the name "
+        "When a phone is provided — this is required for callback responses.\n\n"
+        "Workflow: first identify issues in the input draft, then fix them in "
+        "revised_subject and revised_body, then evaluate that revised version "
+        "against every rubric item. The pass field MUST describe the final "
+        "revised version, not the original draft. Set pass=true when your "
+        "revision satisfies every rubric item, even if the original draft did "
+        "not. The issues array must always list problems found in the original "
+        "draft, even when your revision fixes them; note which problems were "
+        "fixed. Set pass=false only if the revised version still has an "
+        "unresolved rubric violation, and make that clear in the issue text. "
+        "Return the pass field last.\n\n"
         "Always provide revised_subject and revised_body (your fixed version), even if pass=false."
     )
     user = (
@@ -362,7 +456,10 @@ def self_review(
         f"Draft body:\n{draft.get('body', '')}"
     )
     result = _chat_json(
-        system, user, num_predict=REVIEW_NUM_PREDICT, temperature=0.2, label="self_review"
+        system,
+        user,
+        task="review",
+        label="self_review",
     )
     issues = result.get("issues") or []
     if isinstance(issues, str):
@@ -372,14 +469,16 @@ def self_review(
         profile,
     )
     return {
-        "pass": bool(result.get("pass")),
         "issues": [str(i) for i in issues],
         "revised_subject": str(result.get("revised_subject", draft.get("subject", ""))).strip(),
         "revised_body": revised_body,
+        "pass": bool(result.get("pass")),
     }
 
 
-def suggest_search_plan(profile: Dict[str, str]) -> Dict[str, Any]:
+def suggest_search_plan(
+    profile: Dict[str, str], requested_city: str = ""
+) -> Dict[str, Any]:
     """
     Derive a diversified job-search plan from bio + CV.
 
@@ -423,6 +522,7 @@ def suggest_search_plan(profile: Dict[str, str]) -> Dict[str, Any]:
         "Rules:\n"
         "- Return 4 to 6 searches, ranked best-first.\n"
         "- field is the DOMAIN/INDUSTRY, not a job title (e.g. 'FinTech', not 'Quantitative Analyst').\n"
+        "- If a requested city is provided, use that exact city for every search; do not substitute another city.\n"
         "- location is a city when the profile implies one; we will find companies in that city.\n"
         "- Diversify across industries and cities where their background applies.\n"
         "- Prefer Spontaneous application (we email companies directly, not posted roles).\n"
@@ -431,11 +531,15 @@ def suggest_search_plan(profile: Dict[str, str]) -> Dict[str, Any]:
     )
     user = (
         f"Applicant: {full_name or '(name not set)'}\n\n"
+        f"Requested city: {requested_city or '(not specified)'}\n\n"
         f"Bio:\n{bio or '(empty)'}\n\n"
         f"CV highlights:\n{cv or '(empty)'}"
     )
     result = _chat_json(
-        system, user, num_predict=PLAN_NUM_PREDICT, temperature=0.4, label="search_plan"
+        system,
+        user,
+        task="plan",
+        label="search_plan",
     )
 
     raw_searches = result.get("searches") or []

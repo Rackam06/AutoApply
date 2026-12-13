@@ -196,7 +196,7 @@ def save_search_plan(plan: Dict[str, Any], path: str = PLAN_FILE) -> None:
     payload = {
         **plan,
         "generated_at": datetime.now(timezone.utc).replace(microsecond=0).isoformat(),
-        "model": os.getenv("OLLAMA_MODEL", ""),
+        "model": llm.OLLAMA_TASK_CONFIG["plan"].model,
     }
     with open(path, "w", encoding="utf-8") as f:
         json.dump(payload, f, indent=2, ensure_ascii=False)
@@ -243,6 +243,20 @@ def build_searches_from_args(args: argparse.Namespace) -> List[Dict[str, Any]]:
     }]
 
 
+def apply_city_override(plan: Dict[str, Any], city: str) -> Dict[str, Any]:
+    """Constrain every plan angle to an explicitly requested CLI city."""
+    city = city.strip()
+    if not city:
+        return plan
+    return {
+        **plan,
+        "searches": [
+            {**search, "location": city}
+            for search in plan.get("searches") or []
+        ],
+    }
+
+
 def resolve_search_plan(
     args: argparse.Namespace,
     profile: Dict[str, str],
@@ -254,6 +268,10 @@ def resolve_search_plan(
       2. --reuse-plan + search_plan.json → reuse last plan
       3. Else → ask LLM to propose angles from profile
     """
+    requested_city = (args.city or args.location or "").strip()
+    if requested_city:
+        logger.info("Constraining search plan to requested city: %s", requested_city)
+
     if args.field and args.type:
         logger.info("Using manual CLI search override")
         searches = build_searches_from_args(args)
@@ -265,15 +283,20 @@ def resolve_search_plan(
     if args.reuse_plan:
         plan = load_search_plan()
         if plan:
+            plan = apply_city_override(plan, requested_city)
+            if requested_city:
+                save_search_plan(plan)
+                logger.info("Applied requested city to reused plan: %s", requested_city)
             logger.info("Reusing saved plan from %s", PLAN_FILE)
             logger.info("\n%s", format_plan(plan))
             return list(plan["searches"])
         logger.warning("No usable %s — generating a new plan", PLAN_FILE)
 
     logger.info("Asking local LLM for diversified search angles from your profile…")
-    plan = llm.suggest_search_plan(profile)
+    plan = llm.suggest_search_plan(profile, requested_city=requested_city)
+    plan = apply_city_override(plan, requested_city)
     save_search_plan(plan)
-    logger.info("Saved plan → %s", PLAN_FILE)
+    logger.info("Saved plan to %s", PLAN_FILE)
     logger.info("\n%s", format_plan(plan))
     return list(plan["searches"])
 
@@ -386,7 +409,7 @@ def run_worker(args: argparse.Namespace) -> None:
         while True:
             stats["cycles"] += 1
             cycle_start = datetime.now(timezone.utc).isoformat()
-            logger.info("── Cycle %d started at %s ──", stats["cycles"], cycle_start)
+            logger.info("--- Cycle %d started at %s ---", stats["cycles"], cycle_start)
 
             # Rotate through plan: each cycle runs N angles, then advances
             n = max(1, min(args.searches_per_cycle, len(searches)))

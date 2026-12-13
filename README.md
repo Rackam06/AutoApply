@@ -41,7 +41,7 @@ No SaaS. No cloud LLM required. Your `.env`, your CVs, your `leads.db`.
 | **Smart scraping** | Multi-backend search, job-board / ATS link following, contact-page crawling, domain filters |
 | **Email scoring** | 0–100 quality score; jobs/contact prefixes and company domains rank higher |
 | **Local drafting** | Ollama drafts subject/body, then critiques and revises its own draft |
-| **Quality gates** | Deterministic pre-filter (placeholders, length, name/phone) + LLM self-review |
+| **Quality gates** | Deterministic pre-filter + LLM self-review of the final revised email |
 | **SQLite queue** | Concurrent-safe `leads.db` shared by worker and dashboard |
 | **Manual send** | Dry-run previews, delay + jitter, daily send cap, CV attachment by country |
 | **CSV export** | Export anytime; CSV is no longer the source of truth |
@@ -88,9 +88,31 @@ Edit `.env` at least for sending and Ollama:
 | `APPLICANT_*` | Prefill fallbacks for name/phone/website/LinkedIn |
 | `CV_FILE_EN` / `CV_FILE_FR` | Default PDF paths under `docs/` |
 | `OLLAMA_HOST` | Default `http://localhost:11434` |
-| `OLLAMA_MODEL` | e.g. `gemma3:4b-it-qat` |
+| `OLLAMA_MODEL` | Shared fallback model, e.g. `gemma3:4b-it-qat` |
 | `OLLAMA_TIMEOUT` | Read timeout in seconds (use **300+** on CPU) |
 | `DAILY_EMAIL_CAP` | Max real sends per day (default `50`) |
+
+Each LLM step (classify, draft, review, and plan) can override the shared
+model and set Ollama reasoning and context independently. For each step,
+configure `OLLAMA_<STEP>_MODEL`, `OLLAMA_<STEP>_THINK` (`true`/`false`), and
+`OLLAMA_<STEP>_NUM_CTX` (positive integer). Output length and sampling can be
+set with `OLLAMA_<STEP>_NUM_PREDICT` and `OLLAMA_<STEP>_TEMPERATURE`
+(0–2). For example:
+
+```dotenv
+OLLAMA_DRAFT_MODEL=qwen3.5:4b
+OLLAMA_DRAFT_THINK=true
+OLLAMA_DRAFT_NUM_CTX=4096
+OLLAMA_DRAFT_NUM_PREDICT=400
+OLLAMA_DRAFT_TEMPERATURE=0.25
+```
+
+Blank per-step model values inherit `OLLAMA_MODEL`. Reasoning defaults to
+`false` and context defaults to `2048`, preserving the existing request
+behavior. Output length and temperature also default to the prior per-step
+values. Supported step names are `CLASSIFY`, `DRAFT`, `REVIEW`, and `PLAN`.
+The shared `OLLAMA_TIMEOUT` setting still applies to every step. The
+`.env.example` file lists every setting and its default.
 
 > Prefer filling **name, phone, bio, and CVs in the Streamlit profile UI** — that is what the worker uses for planning and drafting. `.env` values are fallbacks.
 
@@ -108,7 +130,7 @@ You can also upload PDFs from the dashboard; they are saved into `docs/`.
 
 ```bash
 ollama serve          # if not already running as a service
-ollama pull gemma3:4b-it-qat   # or whichever model you set in .env
+ollama pull gemma4:e4b   # or whichever model you set in .env
 ```
 
 ### 5. Fill your profile (dashboard)
@@ -134,6 +156,9 @@ python outreach_worker.py
 # Preview search angles only (no scraping)
 python outreach_worker.py --plan-only
 
+# Preview profile-based angles constrained to one city
+python outreach_worker.py --plan-only --city "Toronto"
+
 # Reuse the last plan without calling the LLM again
 python outreach_worker.py --reuse-plan
 
@@ -141,6 +166,10 @@ python outreach_worker.py --reuse-plan
 python outreach_worker.py --field "IT" --city "Montreal"
 python outreach_worker.py --field "FinTech" --city "Paris" --type "Spontaneous application"
 ```
+
+When `--city` (or its `--location` alias) is supplied with a profile-based or
+reused plan, it overrides the location on every search angle. The model is also
+told to use the requested city, and the final override is applied deterministically.
 
 Stop with **Ctrl+C** — you get a run summary. Logs go to stdout and `worker.log`.
 
@@ -181,6 +210,8 @@ pre-filter result. To experiment with prompts, edit `DRAFT_SYSTEM_PROMPT`,
 `DRAFT_NAME_BLOCK_TEMPLATE`, and `DRAFT_USER_PROMPT_TEMPLATE` near the top of
 `tests/test_ollama.py`. They mirror the system, name-block, and user-context
 sections in `llm.py`; changes are used by the diagnostic script only.
+In the full diagnostic run, review issues from the original draft are printed
+before the revision, and the final pass verdict is printed last.
 
 ## Test scraping
 
@@ -258,7 +289,12 @@ python test_ollama.py --ping-only
 python test_ollama.py --model gemma4:e4b
 ```
 
-**Notes for thinking models** (e.g. `gemma4:e4b`): AutoApply sends `think: false` on JSON calls so generation budget is not spent on hidden reasoning.
+**Thinking model note:** With `OLLAMA_<STEP>_THINK=true`, Ollama returns
+reasoning separately from final content. If reasoning uses the generation
+budget and no JSON answer is produced, AutoApply reports the task, model, and
+stop reason without retrying the same request. Increase that step's
+`OLLAMA_<STEP>_NUM_PREDICT` (for example `OLLAMA_REVIEW_NUM_PREDICT`) or disable
+thinking for that step.
 
 **CPU tip:** raise `OLLAMA_TIMEOUT` (300–600). Do not lower it and spam retries — timed-out jobs keep running on the server and block the next request.
 

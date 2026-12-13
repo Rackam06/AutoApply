@@ -17,6 +17,7 @@ import json
 import os
 import sys
 import time
+from dataclasses import replace
 from string import Template
 from typing import Any, Optional
 
@@ -106,7 +107,13 @@ def check_stuck_runner() -> None:
 
 def check_server() -> bool:
     print(f"Host:  {_host()}")
-    print(f"Model: {_model()}")
+    task_models = {
+        task: config.model for task, config in llm.OLLAMA_TASK_CONFIG.items()
+    }
+    task_models["diagnostic"] = _model()
+    print("Models:")
+    for task, model in task_models.items():
+        print(f"  {task}: {model}")
     print(f"Timeout (OLLAMA_TIMEOUT): {os.getenv('OLLAMA_TIMEOUT', '30')}s")
     print()
     check_stuck_runner()
@@ -115,12 +122,15 @@ def check_server() -> bool:
         r.raise_for_status()
         models = [m.get("name") for m in r.json().get("models", [])]
         print(f"✅ Ollama reachable — {len(models)} model(s):")
+        configured = set(task_models.values())
         for name in models:
-            mark = " ← configured" if name == _model() else ""
+            mark = " ← configured" if name in configured else ""
             print(f"   • {name}{mark}")
-        if _model() not in models:
-            print(f"\n❌ Configured model {_model()!r} is NOT installed.")
-            print(f"   Run: ollama pull {_model()}")
+        missing = sorted(configured.difference(models))
+        if missing:
+            print(f"\n❌ Configured model(s) not installed: {', '.join(missing)}")
+            for name in missing:
+                print(f"   Run: ollama pull {name}")
             return False
         return True
     except requests.RequestException as exc:
@@ -251,8 +261,7 @@ def draft_email_with_test_prompts(
     result = llm._chat_json(
         DRAFT_SYSTEM_PROMPT,
         user_prompt,
-        num_predict=llm.DRAFT_NUM_PREDICT,
-        temperature=0.3,
+        task="draft",
         label="test draft",
     )
     body = llm.ensure_signature(str(result.get("body", "")).strip(), profile)
@@ -319,10 +328,10 @@ def run_pipeline(lead: dict, field: str, app_type: str) -> None:
     try:
         review = llm.self_review(profile, lead, draft, field, app_type)
         print(f"OK in {time.time()-t0:.1f}s")
-        print(f"pass:   {review.get('pass')}")
         print(f"issues: {review.get('issues')}")
         print(f"revised subject: {review.get('revised_subject')}")
         print(f"revised body ({llm.word_count(review.get('revised_body',''))} words):\n{review.get('revised_body')}")
+        print(f"pass:   {review.get('pass')}")
     except Exception as exc:
         print(f"FAIL in {time.time()-t0:.1f}s → {exc}")
 
@@ -378,6 +387,10 @@ def main() -> None:
     if args.model:
         os.environ["OLLAMA_MODEL"] = args.model
         llm.OLLAMA_MODEL = args.model
+        llm.OLLAMA_TASK_CONFIG = {
+            task: replace(config, model=args.model)
+            for task, config in llm.OLLAMA_TASK_CONFIG.items()
+        }
 
     print("=" * 60)
     print("AutoApply — Ollama diagnostic")
