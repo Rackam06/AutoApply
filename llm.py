@@ -351,6 +351,7 @@ def draft_email(
 
     system = (
         "You write concise, professional job-application emails. "
+        'Start with "Dear [Company] team,".'
         "Respond with JSON only: {\"subject\": \"...\", \"body\": \"...\"}. "
         "Rules: 80-180 words in body; one clear ask matching the application type; "
         "mention the company by its real name; use only facts from page_context and profile; "
