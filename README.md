@@ -182,6 +182,26 @@ pre-filter result. To experiment with prompts, edit `DRAFT_SYSTEM_PROMPT`,
 `tests/test_ollama.py`. They mirror the system, name-block, and user-context
 sections in `llm.py`; changes are used by the diagnostic script only.
 
+## Test scraping
+
+Run the offline scraper tests (they use sample HTML and make no network
+requests):
+
+```bash
+python tests/test_scraper.py
+```
+
+To inspect how the scraper handles one live company page, including any
+contact-page crawl, run:
+
+```bash
+python tests/test_scraper.py --url https://company.example
+```
+
+The live mode prints the matched email, category, score, country, and page
+context. It checks the supplied site and any same-site contact pages, but does
+not run search or save leads.
+
 ---
 
 ## Project layout
