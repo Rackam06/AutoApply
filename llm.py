@@ -358,6 +358,7 @@ def draft_email(
         "no placeholders like [Company]; professional but human tone; plain text, no markdown. "
         "End with a signature block using the EXACT name and phone provided "
         "(phone on the line after the name). Never invent or approximate the name spelling."
+        "Never use '—' em-dashes."
     )
     name_block = (
         f"Applicant name (spell EXACTLY like this everywhere, including signature): "
@@ -426,10 +427,11 @@ def self_review(
         "3. Be 80-180 words with one clear ask matching field/app_type.\n"
         "4. Sound professional but human, not templated.\n"
         "5. Ground claims in the applicant profile, relevant background only.\n"
-        "6. It's a spontaneous outreach email, not an application for a strict position.\n"
-        "7. Sign / refer to the applicant with the EXACT full name provided "
+        "6. Be a spontaneous outreach email, not an application for a strict position.\n"
+        "7. Sign / refer to the applicant with the EXACT full name provided.\n"
         "8. (letter-for-letter). Fix any misspelling.\n"
-        "9. Signature must include the phone number on the line after the name "
+        "9. Never use '—' em-dashes.\n"
+        "Signature must include the phone number on the line after the name "
         "When a phone is provided — this is required for callback responses.\n\n"
         "Workflow: first identify issues in the input draft, then fix them in "
         "revised_subject and revised_body, then evaluate that revised version "

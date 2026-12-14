@@ -181,6 +181,11 @@ Keep (or restart) the dashboard:
 2. **Flagged** — drafts that failed self-review (check notes)  
 3. **Email Operations** — dry-run first, then send  
 
+The dashboard also shows **Pending Drafts**. Scraped leads are committed as
+soon as each company is scraped, before any LLM drafting. If the worker is
+interrupted, those rows remain visible and an undrafted row can be resumed when
+the scraper finds that lead again.
+
 The worker **never** sends mail. Sending is always a manual click.
 
 ---

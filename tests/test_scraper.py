@@ -7,7 +7,7 @@ import argparse
 import sys
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from bs4 import BeautifulSoup
 
@@ -56,6 +56,23 @@ class EmailScrapingTests(unittest.TestCase):
 
 
 class CompanyScrapingTests(unittest.TestCase):
+    def test_search_notifies_callback_as_company_leads_are_found(self) -> None:
+        url = "https://acme.ca"
+        soup = BeautifulSoup("<html><head><title>Acme Analytics</title></head></html>", "html.parser")
+        leads = [{"Company": "Acme Analytics", "Website": "acme.ca", "Email": "jobs@acme.ca"}]
+        callback = Mock()
+
+        with patch.object(scraper, "DDGS") as ddgs_class, patch.object(
+            scraper, "fetch_page", return_value=soup
+        ), patch.object(scraper, "scrape_company_url", return_value=leads), patch.object(
+            scraper.time, "sleep"
+        ):
+            ddgs_class.return_value.text.return_value = [{"href": url}]
+            result = scraper.search_and_scrape(["FinTech companies"], on_lead=callback)
+
+        self.assertEqual(result, leads)
+        callback.assert_called_once_with(leads[0])
+
     def test_scrapes_contact_page_and_returns_company_lead(self) -> None:
         base_url = "https://acme.ca"
         contact_url = f"{base_url}/contact-us"

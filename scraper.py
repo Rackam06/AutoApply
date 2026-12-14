@@ -685,8 +685,9 @@ def search_and_scrape(
     max_results: int = 10,
     region: str = "wt-wt",
     debug_fn: Optional[Callable[[str], None]] = None,
+    on_lead: Optional[Callable[[dict], None]] = None,
 ) -> List[dict]:
-    """Run structured search queries, filter noise, scrape company pages."""
+    """Run searches and optionally notify as each company lead is discovered."""
     log = debug_fn or (lambda _: None)
 
     if not queries:
@@ -787,6 +788,9 @@ def search_and_scrape(
             leads = scrape_company_url(t_url, debug_fn=log)
             if leads:
                 company_domains_seen.add(t_netloc)
+                if on_lead:
+                    for lead in leads:
+                        on_lead(lead)
                 found_leads.extend(leads)
                 log(f"  🎉 {len(leads)} lead(s) from {t_netloc}")
 

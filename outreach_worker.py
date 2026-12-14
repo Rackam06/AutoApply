@@ -165,13 +165,18 @@ def scrape_lead_to_db(
     conn,
     min_score: int,
 ) -> Optional[Dict[str, Any]]:
-    """Insert scraped lead if new and above min_score. Returns DB row or None."""
+    """Save a new lead immediately, or resume its existing undrafted row."""
+    website = normalize_domain(raw_lead.get("Website") or "")
+    email = (raw_lead.get("Email") or "").lower().strip()
+
+    pending = db.get_pending_lead_for_scrape(website, email, conn=conn)
+    if pending:
+        return pending
+
     score = int(raw_lead.get("Score") or 0)
     if score < min_score:
         return None
 
-    website = normalize_domain(raw_lead.get("Website") or "")
-    email = (raw_lead.get("Email") or "").lower().strip()
     if db.lead_exists(website, email, conn=conn):
         return None
 
@@ -327,16 +332,37 @@ def run_one_search(
     def log_fn(msg: str) -> None:
         logger.debug(msg)
 
-    found = search_and_scrape(queries, max_results=max_results, region=region, debug_fn=log_fn)
+    queued_leads: List[Dict[str, Any]] = []
+    queued_ids: set[int] = set()
+
+    def persist_scraped_lead(raw_lead: Dict[str, Any]) -> None:
+        lead_row = scrape_lead_to_db(raw_lead, conn, min_score)
+        if lead_row is None:
+            stats["skipped"] += 1
+            return
+        lead_id = int(lead_row["id"])
+        if lead_id in queued_ids:
+            stats["skipped"] += 1
+            return
+        queued_ids.add(lead_id)
+        queued_leads.append(lead_row)
+        stats["leads_found"] += 1
+        logger.info(
+            "Saved pending lead: %s | %s",
+            lead_row.get("company", "?"),
+            lead_row.get("email", "?"),
+        )
+
+    found = search_and_scrape(
+        queries,
+        max_results=max_results,
+        region=region,
+        debug_fn=log_fn,
+        on_lead=persist_scraped_lead,
+    )
     logger.info("Scrape returned %d raw lead(s) for %r", len(found), field)
 
-    for raw in found:
-        lead_row = scrape_lead_to_db(raw, conn, min_score)
-        if lead_row is None:
-            stats["skipped_dup"] += 1
-            continue
-
-        stats["leads_found"] += 1
+    for lead_row in queued_leads:
         fresh_profile = db.get_profile(conn=conn)
 
         status = process_lead_draft(fresh_profile, lead_row, field, app_type, logger)
@@ -391,7 +417,7 @@ def run_worker(args: argparse.Namespace) -> None:
         "ready": 0,
         "flagged": 0,
         "rejected": 0,
-        "skipped_dup": 0,
+        "skipped": 0,
     }
     start_time = time.time()
     search_index = 0
@@ -454,7 +480,7 @@ def run_worker(args: argparse.Namespace) -> None:
             f"  Ready to send:  {stats['ready']}\n"
             f"  Flagged:        {stats['flagged']}\n"
             f"  Rejected:       {stats['rejected']}\n"
-            f"  Skipped (dup):  {stats['skipped_dup']}\n"
+            f"  Skipped (score/duplicate): {stats['skipped']}\n"
             f"  Runtime:        {runtime}\n"
             f"{'=' * 50}"
         )

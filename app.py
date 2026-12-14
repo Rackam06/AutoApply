@@ -467,12 +467,13 @@ with st.expander("➕ Add Lead Manually"):
 # ══ 3. METRICS ═══════════════════════════════════════════════════════════════
 
 st.markdown("---")
-m1, m2, m3, m4, m5 = st.columns(5)
+m1, m2, m3, m4, m5, m6 = st.columns(6)
 m1.metric("Ready to Send", db.count_leads(draft_status="ready_to_send"))
 m2.metric("Flagged", db.count_leads(draft_status="flagged"))
 m3.metric("Pending Send", db.count_leads(draft_status="ready_to_send", status="pending"))
 m4.metric("Sent Today", _today_sent_count())
-m5.metric("Total in DB", db.count_leads())
+m5.metric("Pending Drafts", db.count_leads(draft_status="none"))
+m6.metric("Total in DB", db.count_leads())
 
 # ══ 4. READY TO SEND ═════════════════════════════════════════════════════════
 
@@ -536,6 +537,30 @@ with st.expander(f"🚩 Flagged ({len(flagged_leads)})", expanded=len(flagged_le
                 else (lead.get("draft_body") or ""),
             })
         st.dataframe(pd.DataFrame(flagged_rows), hide_index=True, width="stretch")
+
+pending_drafts = db.get_leads(draft_status="none")
+with st.expander(f"Pending Drafts ({len(pending_drafts)})", expanded=bool(pending_drafts)):
+    if not pending_drafts:
+        st.caption("No saved leads are waiting for a draft.")
+    else:
+        st.caption(
+            "These leads are already saved. If the worker was interrupted, "
+            "it can resume drafting when it discovers the lead again."
+        )
+        st.dataframe(
+            pd.DataFrame([
+                {
+                    "Company": lead.get("company", ""),
+                    "Email": lead.get("email", ""),
+                    "Website": lead.get("website", ""),
+                    "Score": lead.get("score", 0),
+                    "Date Added": (lead.get("created_at") or "")[:10],
+                }
+                for lead in pending_drafts
+            ]),
+            hide_index=True,
+            width="stretch",
+        )
 
 # Export
 all_leads = db.get_leads()

@@ -101,6 +101,25 @@ def lead_exists(domain: str, email: Optional[str] = None, conn: Optional[sqlite3
             conn.close()
 
 
+def get_pending_lead_for_scrape(
+    domain: str,
+    email: str,
+    conn: sqlite3.Connection,
+) -> Optional[Dict[str, Any]]:
+    """Find an undrafted lead matching the email or company domain."""
+    row = conn.execute(
+        """
+        SELECT * FROM leads
+        WHERE draft_status = 'none'
+          AND (lower(email) = ? OR lower(website) = ?)
+        ORDER BY CASE WHEN lower(email) = ? THEN 0 ELSE 1 END
+        LIMIT 1
+        """,
+        (email.lower().strip(), domain.lower().strip(), email.lower().strip()),
+    ).fetchone()
+    return dict(row) if row else None
+
+
 def insert_lead(lead: Dict[str, Any], conn: Optional[sqlite3.Connection] = None) -> Optional[int]:
     """Insert a lead. Returns new row id, or None if duplicate."""
     own_conn = conn is None
