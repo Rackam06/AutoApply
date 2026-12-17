@@ -10,6 +10,7 @@ leads.db-*
 worker.log
 worker.log.*
 search_plan.json
+roadmap.txt
 
 # Python #
 __pycache__/
