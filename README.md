@@ -6,7 +6,7 @@
 
 **Find company contacts, draft tailored outreach with a local LLM, and send applications — on your machine, under your control.**
 
-AutoApply is a local-first job outreach toolkit: a Streamlit dashboard for review & sending, plus an unattended worker that scrapes leads, proposes search angles from your profile, drafts emails with Ollama, self-reviews them, and queues only the ones that pass.
+AutoApply is a local-first job outreach toolkit: a Streamlit dashboard for review & sending, plus an unattended worker that turns your profile into cross-industry employer searches, ranks evidence-backed company candidates, scrapes contact pages, drafts emails with Ollama, self-reviews them, and queues only the ones that pass.
 
 No SaaS. No cloud LLM required. Your `.env`, your CVs, your `leads.db`.
 
@@ -92,7 +92,7 @@ Edit `.env` at least for sending and Ollama:
 | `OLLAMA_TIMEOUT` | Read timeout in seconds (use **300+** on CPU) |
 | `DAILY_EMAIL_CAP` | Max real sends per day (default `50`) |
 
-Each LLM step (classify, draft, review, and plan) can override the shared
+Each LLM step (classify, draft, review, plan, and employer discovery) can override the shared
 model and set Ollama reasoning and context independently. For each step,
 configure `OLLAMA_<STEP>_MODEL`, `OLLAMA_<STEP>_THINK` (`true`/`false`), and
 `OLLAMA_<STEP>_NUM_CTX` (positive integer). Output length and sampling can be
@@ -110,7 +110,8 @@ OLLAMA_DRAFT_TEMPERATURE=0.25
 Blank per-step model values inherit `OLLAMA_MODEL`. Reasoning defaults to
 `false` and context defaults to `2048`, preserving the existing request
 behavior. Output length and temperature also default to the prior per-step
-values. Supported step names are `CLASSIFY`, `DRAFT`, `REVIEW`, and `PLAN`.
+values. Supported step names are `CLASSIFY`, `DRAFT`, `REVIEW`, `PLAN`, and
+`DISCOVER`.
 The shared `OLLAMA_TIMEOUT` setting still applies to every step. The
 `.env.example` file lists every setting and its default.
 
@@ -194,11 +195,34 @@ The worker **never** sends mail. Sending is always a manual click.
 
 1. Morning: ensure Ollama is up and profile is saved.  
 2. `python outreach_worker.py` (or `--reuse-plan` if yesterday’s plan was good).  
-3. Leave it running; it rotates search angles across cycles (default 15 min apart).  
+3. Leave it running; it rotates search angles across cycles (default 2 min apart).
 4. Open the dashboard when you have time → skim Ready to Send → dry-run → send a small batch.  
 5. Ctrl+C the worker when you’re done for the day.
 
 Edit `search_plan.json` by hand anytime, then use `--reuse-plan`.
+
+### Preview employer discovery
+
+The worker's profile plan now targets job functions across relevant employer
+industries, searches through DDGS auto-selection, and asks the configured local
+discovery model to rank only companies supported by search-result evidence.
+Preview candidates and their evidence without scraping company sites, saving
+leads, or rewriting the saved plan:
+
+```bash
+python outreach_worker.py --discovery-preview --city "Toronto"
+```
+
+The preview reports query/result/candidate counts, candidate websites, fit
+rationales, evidence URLs, and contact-page search terms. Normal worker runs
+use the same discovery flow before scraping accepted employer sites. Search
+provider results are best-effort, not a complete list of employers. Configure
+the discovery LLM independently with `OLLAMA_DISCOVER_*`; its default context
+is 8192 tokens to accommodate compact batches of web results.
+
+The worker writes detailed output to `worker.log` (rotated at 2 MB, keeping
+three backups). Search retries, failures, and per-query result counts are
+recorded there; the active log path is printed when the worker starts.
 
 ## Test email drafting with a scraped lead
 
@@ -272,7 +296,7 @@ python outreach_worker.py [options]
   --type                  Application type (default: Spontaneous application)
   --remote                Include remote (manual mode)
   --searches-per-cycle N  Angles per cycle (default 1; rotates through plan)
-  --cycle-interval SEC    Sleep between cycles (default 900)
+  --cycle-interval SEC    Sleep between cycles (default 120)
   --min-score N           Skip leads below this score (default 40)
   --max-results N         Search hits per backend query (default 10)
 ```

@@ -71,6 +71,12 @@ class CompanyScrapingTests(unittest.TestCase):
             result = scraper.search_and_scrape(["FinTech companies"], on_lead=callback)
 
         self.assertEqual(result, leads)
+        ddgs_class.return_value.text.assert_called_once_with(
+            "FinTech companies",
+            region="wt-wt",
+            max_results=10,
+            backend="auto",
+        )
         callback.assert_called_once_with(leads[0])
 
     def test_scrapes_contact_page_and_returns_company_lead(self) -> None:
@@ -116,6 +122,43 @@ class CompanyScrapingTests(unittest.TestCase):
         self.assertEqual(leads[0]["Email Type"], "jobs")
         self.assertEqual(leads[0]["Country"], "Canada")
         self.assertIn("Contact Acme Analytics", leads[0]["page_context"])
+
+    def test_checks_contact_pages_even_with_homepage_email_and_deduplicates(self) -> None:
+        base_url = "https://acme.ca"
+        contact_url = f"{base_url}/contact-us"
+        pages = {
+            base_url: BeautifulSoup(
+                """
+                <html><head><title>Acme Analytics</title></head><body>
+                    <a href="mailto:info@acme.ca">Email us</a>
+                    <a href="/contact-us">Contact</a>
+                </body></html>
+                """,
+                "html.parser",
+            ),
+            contact_url: BeautifulSoup(
+                """
+                <html><head><title>Contact Acme Analytics</title></head><body>
+                    <a href="mailto:info@acme.ca">General inquiries</a>
+                    <a href="mailto:jane.doe@acme.ca">Jane Doe</a>
+                </body></html>
+                """,
+                "html.parser",
+            ),
+        }
+        fetched_urls: list[str] = []
+
+        def fake_fetch_page(url: str) -> BeautifulSoup | None:
+            fetched_urls.append(url)
+            return pages.get(url)
+
+        with patch.object(scraper, "fetch_page", side_effect=fake_fetch_page):
+            leads = scraper.scrape_company_url(base_url)
+
+        emails = [lead["Email"] for lead in leads]
+        self.assertIn(contact_url, fetched_urls)
+        self.assertEqual(set(emails), {"info@acme.ca", "jane.doe@acme.ca"})
+        self.assertEqual(len(emails), len(set(emails)))
 
     def test_skips_blocked_domain_before_fetching(self) -> None:
         with patch.object(scraper, "fetch_page") as fetch_page:

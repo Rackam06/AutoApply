@@ -34,9 +34,12 @@ import db
 import llm
 from cv_utils import build_cv_text_for_llm, cv_file_status, resolve_cv_paths
 from scraper import (
-    build_company_discovery_queries,
+    EmployerSearchBrief,
+    build_employer_discovery_queries,
     normalize_domain,
-    search_and_scrape,
+    scrape_company_url,
+    search_web_results,
+    validate_employer_candidates,
 )
 
 load_dotenv()
@@ -48,11 +51,28 @@ PLAN_FILE = "search_plan.json"
 def setup_logging() -> logging.Logger:
     fmt = logging.Formatter("%(asctime)s %(levelname)s %(message)s")
     root = logging.getLogger()
-    if not root.handlers:
-        root.setLevel(logging.INFO)
-        fh = RotatingFileHandler(LOG_FILE, maxBytes=2_000_000, backupCount=3)
+    root.setLevel(logging.INFO)
+    log_path = os.path.abspath(LOG_FILE)
+    if not any(
+        getattr(handler, "baseFilename", None) == log_path
+        for handler in root.handlers
+    ):
+        fh = RotatingFileHandler(
+            LOG_FILE,
+            maxBytes=2_000_000,
+            backupCount=3,
+            encoding="utf-8",
+        )
         fh.setFormatter(fmt)
         root.addHandler(fh)
+    if not any(
+        isinstance(handler, logging.StreamHandler)
+        and not isinstance(handler, logging.FileHandler)
+        for handler in root.handlers
+    ):
+        reconfigure_stdout = getattr(sys.stdout, "reconfigure", None)
+        if reconfigure_stdout:
+            reconfigure_stdout(errors="backslashreplace")
         sh = logging.StreamHandler(sys.stdout)
         sh.setFormatter(fmt)
         root.addHandler(sh)
@@ -233,6 +253,12 @@ def format_plan(plan: Dict[str, Any]) -> str:
             f"  {i}. [{s.get('app_type')}] {s.get('field')} "
             f"({loc}, {remote})"
         )
+        if s.get("industries"):
+            lines.append(f"      employer industries: {', '.join(s['industries'])}")
+        if s.get("functions"):
+            lines.append(f"      functions: {', '.join(s['functions'])}")
+        if s.get("location_variants"):
+            lines.append(f"      location scope: {', '.join(s['location_variants'])}")
         if s.get("why"):
             lines.append(f"      why: {s['why']}")
     return "\n".join(lines)
@@ -243,7 +269,7 @@ def build_searches_from_args(args: argparse.Namespace) -> List[Dict[str, Any]]:
         "field": args.field.strip(),
         "app_type": args.type or "Spontaneous application",
         "location": (args.city or args.location or "").strip(),
-        "remote": bool(args.remote),
+        "remote": bool(getattr(args, "remote", False)),
         "why": "Manual CLI override",
     }]
 
@@ -253,12 +279,25 @@ def apply_city_override(plan: Dict[str, Any], city: str) -> Dict[str, Any]:
     city = city.strip()
     if not city:
         return plan
+    searches = []
+    for search in plan.get("searches") or []:
+        variants = search.get("location_variants") or search.get("locations") or []
+        if isinstance(variants, str):
+            variants = [variants]
+        variants = [str(value).strip() for value in variants if str(value).strip()]
+        if not any(value.casefold() == city.casefold() for value in variants):
+            variants = []
+        variants = [city] + [
+            value for value in variants if value.casefold() != city.casefold()
+        ]
+        searches.append({
+            **search,
+            "location": city,
+            "location_variants": variants[:4],
+        })
     return {
         **plan,
-        "searches": [
-            {**search, "location": city}
-            for search in plan.get("searches") or []
-        ],
+        "searches": searches,
     }
 
 
@@ -266,6 +305,8 @@ def resolve_search_plan(
     args: argparse.Namespace,
     profile: Dict[str, str],
     logger: logging.Logger,
+    *,
+    persist: bool = True,
 ) -> List[Dict[str, Any]]:
     """
     Decide which searches to run:
@@ -281,7 +322,8 @@ def resolve_search_plan(
         logger.info("Using manual CLI search override")
         searches = build_searches_from_args(args)
         plan = {"summary": "Manual override from CLI flags.", "searches": searches}
-        save_search_plan(plan)
+        if persist:
+            save_search_plan(plan)
         logger.info("\n%s", format_plan(plan))
         return searches
 
@@ -289,7 +331,7 @@ def resolve_search_plan(
         plan = load_search_plan()
         if plan:
             plan = apply_city_override(plan, requested_city)
-            if requested_city:
+            if requested_city and persist:
                 save_search_plan(plan)
                 logger.info("Applied requested city to reused plan: %s", requested_city)
             logger.info("Reusing saved plan from %s", PLAN_FILE)
@@ -300,20 +342,111 @@ def resolve_search_plan(
     logger.info("Asking local LLM for diversified search angles from your profile…")
     plan = llm.suggest_search_plan(profile, requested_city=requested_city)
     plan = apply_city_override(plan, requested_city)
-    save_search_plan(plan)
-    logger.info("Saved plan to %s", PLAN_FILE)
+    if persist:
+        save_search_plan(plan)
+        logger.info("Saved plan to %s", PLAN_FILE)
     logger.info("\n%s", format_plan(plan))
     return list(plan["searches"])
 
 
+def research_employers_for_search(
+    search: EmployerSearchBrief,
+    profile: Dict[str, str],
+    *,
+    max_results: int,
+    logger: logging.Logger,
+) -> tuple[List[str], List[dict], List[dict], Dict[str, int]]:
+    queries = build_employer_discovery_queries(search)
+    locations = (
+        search.get("location_variants")
+        or search.get("locations")
+        or ([search.get("location")] if search.get("location") else [])
+    )
+    location = search.get("location") or ""
+    region = region_for_location(location)
+
+    def search_log(message: str) -> None:
+        lowered = message.lower()
+        if any(word in lowered for word in ("failed", "retry", "error")):
+            logger.warning(message)
+        elif "search outcome" in lowered:
+            logger.info(message)
+        else:
+            logger.debug(message)
+
+    results = search_web_results(
+        queries,
+        max_results=max_results,
+        region=region,
+        debug_fn=search_log,
+    )
+    candidates = llm.discover_employers(profile, search, results) if results else []
+    validation = validate_employer_candidates(
+        candidates,
+        results,
+        allowed_locations=locations,
+    )
+    rejected = validation["rejected"]
+    return queries, results, validation["accepted"], rejected
+
+
+def run_discovery_preview(
+    searches: List[Dict[str, Any]],
+    profile: Dict[str, str],
+    *,
+    max_results: int,
+    logger: logging.Logger,
+) -> None:
+    """Preview evidence-backed employer candidates without scraping or saving leads."""
+    for index, search in enumerate(searches, 1):
+        logger.info(
+            "Discovery preview %d/%d: %s (%s)",
+            index,
+            len(searches),
+            search.get("field", ""),
+            search.get("location") or "anywhere",
+        )
+        queries, results, candidates, rejected = research_employers_for_search(
+            search,
+            profile,
+            max_results=max_results,
+            logger=logger,
+        )
+        backend_counts = {
+            backend: sum(result.get("backend") == backend for result in results)
+            for backend in sorted({result.get("backend", "") for result in results})
+        }
+        logger.info("Search queries: %s", " | ".join(queries))
+        logger.info(
+            "Discovery counts: queries=%d results=%d backends=%s candidates=%d rejected=%s",
+            len(queries),
+            len(results),
+            backend_counts,
+            len(candidates),
+            rejected,
+        )
+        for candidate in candidates:
+            logger.info(
+                "Candidate: %s | %s | industry=%s | location=%s | evidence=%s | "
+                "fit=%s | contact terms=%s",
+                candidate["company"],
+                candidate["website_url"],
+                candidate["industry"] or "unspecified",
+                candidate["location"] or "unspecified",
+                candidate["evidence_url"],
+                candidate["fit_reason"],
+                ", ".join(candidate["contact_search_terms"]) or "default contact paths",
+            )
+
+
 def run_one_search(
-    search: Dict[str, Any],
+    search: EmployerSearchBrief,
     *,
     conn,
     profile: Dict[str, str],
     min_score: int,
     max_results: int,
-    stats: Dict[str, int],
+    stats: Dict[str, Any],
     logger: logging.Logger,
 ) -> None:
     field = search["field"]
@@ -325,12 +458,32 @@ def run_one_search(
         "Searching: field=%r type=%r location=%r remote=%s",
         field, app_type, location or "(any)", remote,
     )
-    region = region_for_location(location)
-    # Company discovery: find real company websites (field + city), not job boards.
-    queries = build_company_discovery_queries(field, location)
 
-    def log_fn(msg: str) -> None:
-        logger.debug(msg)
+    queries, results, candidates, rejected = research_employers_for_search(
+        search,
+        profile,
+        max_results=max_results,
+        logger=logger,
+    )
+    stats["queries"] += len(queries)
+    stats["search_results"] += len(results)
+    stats["candidates"] += len(candidates)
+    stats["candidate_rejected"] += sum(rejected.values())
+    backend_counts = {
+        backend: sum(result.get("backend") == backend for result in results)
+        for backend in sorted({result.get("backend", "") for result in results})
+    }
+    backend_totals = stats["backend_results"]
+    for backend, count in backend_counts.items():
+        backend_totals[backend] = backend_totals.get(backend, 0) + count
+    logger.info(
+        "Discovery: queries=%d results=%d backends=%s candidates=%d rejected=%s",
+        len(queries),
+        len(results),
+        backend_counts,
+        len(candidates),
+        rejected,
+    )
 
     queued_leads: List[Dict[str, Any]] = []
     queued_ids: set[int] = set()
@@ -346,21 +499,44 @@ def run_one_search(
             return
         queued_ids.add(lead_id)
         queued_leads.append(lead_row)
-        stats["leads_found"] += 1
+        stats["saved_leads"] += 1
         logger.info(
             "Saved pending lead: %s | %s",
             lead_row.get("company", "?"),
             lead_row.get("email", "?"),
         )
 
-    found = search_and_scrape(
-        queries,
-        max_results=max_results,
-        region=region,
-        debug_fn=log_fn,
-        on_lead=persist_scraped_lead,
-    )
-    logger.info("Scrape returned %d raw lead(s) for %r", len(found), field)
+    attempted_domains: set[str] = stats.setdefault("attempted_domains", set())
+    for candidate in candidates:
+        website_url = candidate["website_url"]
+        domain = normalize_domain(website_url)
+        if domain in attempted_domains:
+            stats["repeat_candidates_skipped"] = (
+                stats.get("repeat_candidates_skipped", 0) + 1
+            )
+            continue
+        attempted_domains.add(domain)
+        stats["companies_scraped"] += 1
+        logger.info(
+            "Scraping employer %s | %s | industry=%s | location=%s",
+            candidate["company"],
+            website_url,
+            candidate["industry"] or "unspecified",
+            candidate["location"] or "unspecified",
+        )
+        found = scrape_company_url(
+            website_url,
+            debug_fn=logger.debug,
+            contact_search_terms=candidate["contact_search_terms"],
+        )
+        stats["emails_extracted"] += len(found)
+        for raw_lead in found:
+            persist_scraped_lead(raw_lead)
+        logger.info(
+            "Employer scrape returned %d email lead(s) for %s",
+            len(found),
+            candidate["company"],
+        )
 
     for lead_row in queued_leads:
         fresh_profile = db.get_profile(conn=conn)
@@ -387,6 +563,7 @@ def run_one_search(
 
 def run_worker(args: argparse.Namespace) -> None:
     logger = setup_logging()
+    logger.info("Detailed log file: %s", os.path.abspath(LOG_FILE))
     conn = db.get_connection()
 
     profile = db.get_profile()
@@ -404,16 +581,43 @@ def run_worker(args: argparse.Namespace) -> None:
             cv_file_status(fr_path),
         )
 
-    searches = resolve_search_plan(args, profile, logger)
+    searches = resolve_search_plan(
+        args,
+        profile,
+        logger,
+        persist=not args.discovery_preview,
+    )
 
     if args.plan_only:
         logger.info("Plan-only mode — exiting without scraping.")
         conn.close()
         return
+    if args.discovery_preview:
+        logger.info(
+            "Discovery preview mode — searching and ranking candidates without "
+            "scraping company sites or saving leads."
+        )
+        run_discovery_preview(
+            searches,
+            profile,
+            max_results=args.max_results,
+            logger=logger,
+        )
+        conn.close()
+        return
 
     stats = {
         "cycles": 0,
-        "leads_found": 0,
+        "queries": 0,
+        "search_results": 0,
+        "backend_results": {},
+        "candidates": 0,
+        "candidate_rejected": 0,
+        "companies_scraped": 0,
+        "attempted_domains": set(),
+        "repeat_candidates_skipped": 0,
+        "emails_extracted": 0,
+        "saved_leads": 0,
         "ready": 0,
         "flagged": 0,
         "rejected": 0,
@@ -456,13 +660,13 @@ def run_worker(args: argparse.Namespace) -> None:
                 )
 
             logger.info(
-                "Cycle %d done — sleeping %ds (ready=%d flagged=%d rejected=%d total_found=%d)",
+                "Cycle %d done — sleeping %ds (ready=%d flagged=%d rejected=%d saved=%d)",
                 stats["cycles"],
                 args.cycle_interval,
                 stats["ready"],
                 stats["flagged"],
                 stats["rejected"],
-                stats["leads_found"],
+                stats["saved_leads"],
             )
             time.sleep(args.cycle_interval)
 
@@ -476,7 +680,15 @@ def run_worker(args: argparse.Namespace) -> None:
             f"\n{'=' * 50}\n"
             f"Worker stopped (Ctrl+C)\n"
             f"  Cycles run:     {stats['cycles']}\n"
-            f"  Leads found:    {stats['leads_found']}\n"
+            f"  Search queries: {stats['queries']}\n"
+            f"  Web results:    {stats['search_results']}\n"
+            f"  By backend:     {stats['backend_results']}\n"
+            f"  Candidates:     {stats['candidates']} accepted, "
+            f"{stats['candidate_rejected']} rejected\n"
+            f"  Sites scraped:  {stats['companies_scraped']}\n"
+            f"  Repeat candidates skipped: {stats['repeat_candidates_skipped']}\n"
+            f"  Emails found:   {stats['emails_extracted']}\n"
+            f"  Leads saved:    {stats['saved_leads']}\n"
             f"  Ready to send:  {stats['ready']}\n"
             f"  Flagged:        {stats['flagged']}\n"
             f"  Rejected:       {stats['rejected']}\n"
@@ -523,6 +735,11 @@ def main() -> None:
         help="Generate/print search plan and exit (no scraping)",
     )
     parser.add_argument(
+        "--discovery-preview",
+        action="store_true",
+        help="Search online and preview evidence-backed company candidates without scraping or saving leads",
+    )
+    parser.add_argument(
         "--reuse-plan",
         action="store_true",
         help=f"Reuse {PLAN_FILE} instead of regenerating with the LLM",
@@ -542,8 +759,8 @@ def main() -> None:
     parser.add_argument(
         "--cycle-interval",
         type=int,
-        default=900,
-        help="Seconds between scrape cycles (default: 900)",
+        default=120,
+        help="Seconds between scrape cycles (default: 120)",
     )
     parser.add_argument(
         "--min-score",
@@ -555,6 +772,8 @@ def main() -> None:
 
     if args.type and not args.field:
         parser.error("--type requires --field.")
+    if args.plan_only and args.discovery_preview:
+        parser.error("--plan-only and --discovery-preview cannot be used together.")
 
     run_worker(args)
 

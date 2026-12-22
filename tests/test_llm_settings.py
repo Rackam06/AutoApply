@@ -54,6 +54,24 @@ class OllamaTaskConfigTests(unittest.TestCase):
         self.assertEqual(config.num_predict, 512)
         self.assertEqual(config.temperature, 0.1)
 
+    def test_discovery_step_has_large_context_default(self) -> None:
+        with patch.dict(
+            os.environ,
+            {
+                "OLLAMA_DISCOVER_MODEL": "",
+                "OLLAMA_DISCOVER_THINK": "false",
+                "OLLAMA_DISCOVER_NUM_PREDICT": "1400",
+                "OLLAMA_DISCOVER_TEMPERATURE": "0.1",
+            },
+            clear=False,
+        ):
+            os.environ.pop("OLLAMA_DISCOVER_NUM_CTX", None)
+            config = llm._task_config("discover")
+
+        self.assertEqual(config.model, llm.OLLAMA_MODEL)
+        self.assertEqual(config.num_ctx, 8192)
+        self.assertEqual(config.num_predict, 1400)
+
     def test_invalid_reasoning_or_context_settings_raise_clear_errors(self) -> None:
         with patch.dict(os.environ, {"OLLAMA_PLAN_THINK": "sometimes"}, clear=False):
             with self.assertRaisesRegex(ValueError, "OLLAMA_PLAN_THINK must be true or false"):

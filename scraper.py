@@ -6,12 +6,49 @@ Headless-safe: no Streamlit imports.
 import json
 import re
 import time
-from typing import Callable, List, Optional
+from typing import Callable, Dict, List, Optional, TypedDict
 from urllib.parse import urljoin, urlparse
 
 import requests
 from bs4 import BeautifulSoup
 from ddgs import DDGS
+
+
+class EmployerSearchBrief(TypedDict, total=False):
+    field: str
+    functions: List[str]
+    industries: List[str]
+    keywords: List[str]
+    app_type: str
+    location: str
+    location_variants: List[str]
+    remote: bool
+    why: str
+
+
+class EmployerSearchResult(TypedDict):
+    title: str
+    snippet: str
+    url: str
+    query: str
+    backend: str
+
+
+class EmployerCandidate(TypedDict):
+    company: str
+    website_url: str
+    industry: str
+    location: str
+    fit_reason: str
+    hiring_evidence: str
+    evidence_url: str
+    contact_search_terms: List[str]
+
+
+class EmployerCandidateValidation(TypedDict):
+    accepted: List[EmployerCandidate]
+    rejected: Dict[str, int]
+
 
 # ─── DOMAIN / KEYWORD LISTS ───────────────────────────────────────────────────
 
@@ -185,6 +222,8 @@ REQUEST_HEADERS = {
     "Accept-Language": "en-US,en;q=0.9,fr;q=0.8",
     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
 }
+
+DEFAULT_SEARCH_BACKEND = "auto"
 
 TLD_COUNTRY_MAP = {
     ".fr": "France", ".de": "Germany", ".co.uk": "United Kingdom", ".uk": "United Kingdom",
@@ -402,6 +441,258 @@ def build_company_discovery_queries(field: str, city: str = "") -> List[str]:
     return unique[:8]
 
 
+def build_employer_discovery_queries(search: EmployerSearchBrief) -> List[str]:
+    """Create cross-industry queries for functions the applicant can perform."""
+    job_functions = search.get("functions") or search.get("job_function") or []
+    if isinstance(job_functions, str):
+        job_functions = [job_functions]
+    if not job_functions:
+        job_functions = [search.get("field") or ""]
+
+    industries = search.get("industries") or [
+        "retail", "logistics", "manufacturing", "financial services"
+    ]
+    if isinstance(industries, str):
+        industries = [industries]
+    keywords = search.get("keywords") or []
+    if isinstance(keywords, str):
+        keywords = [keywords]
+
+    locations = (
+        search.get("location_variants")
+        or search.get("locations")
+        or [search.get("location") or ""]
+    )
+    if isinstance(locations, str):
+        locations = [locations]
+    locations = [str(location).strip() for location in locations if str(location).strip()]
+    if not locations:
+        locations = [""]
+    locations = locations[:3]
+
+    function = next((str(value).strip() for value in job_functions if str(value).strip()), "")
+    if not function:
+        return []
+    industry_values = [
+        str(value).strip() for value in industries if str(value).strip()
+    ][:4]
+    keyword_text = " ".join(
+        str(value).strip() for value in keywords[:3] if str(value).strip()
+    )
+    remote = bool(search.get("remote"))
+
+    queries: List[str] = []
+    primary_location = locations[0]
+    primary_suffix = f" {primary_location}" if primary_location else ""
+    remote_suffix = " remote" if remote else ""
+    for industry in industry_values:
+        queries.append(
+            f"{industry} companies hiring {function}{primary_suffix}{remote_suffix}"
+        )
+    for index, location in enumerate(locations[1:], start=1):
+        industry = industry_values[(index - 1) % len(industry_values)] if industry_values else ""
+        subject = f"{industry} {function}".strip()
+        suffix = f" {location}" if location else ""
+        queries.append(f"{subject} employers careers{suffix}{remote_suffix}")
+    if keyword_text:
+        for industry in industry_values:
+            queries.append(
+                f"{industry} company careers {keyword_text}{primary_suffix}{remote_suffix}"
+            )
+    if not industry_values:
+        for location in locations:
+            suffix = f" {location}" if location else ""
+            queries.append(f"companies hiring {function}{suffix}{remote_suffix}")
+
+    seen: set[str] = set()
+    unique: List[str] = []
+    for query in queries:
+        normalized = " ".join(query.split())
+        if normalized.lower() not in seen:
+            seen.add(normalized.lower())
+            unique.append(normalized)
+        if len(unique) >= 8:
+            break
+    return unique
+
+
+def search_web_results(
+    queries: List[str],
+    max_results: int = 10,
+    region: str = "wt-wt",
+    debug_fn: Optional[Callable[[str], None]] = None,
+    max_total_results: int = 36,
+) -> List[EmployerSearchResult]:
+    """Search selected DDGS backends and retain compact result provenance."""
+    log = debug_fn or (lambda _: None)
+    if not queries:
+        return []
+    backends = [DEFAULT_SEARCH_BACKEND]
+    results: List[EmployerSearchResult] = []
+    seen_urls: set[str] = set()
+
+    for query in queries:
+        for backend in backends:
+            log(f'[{backend}] Searching: "{query}"')
+            backend_results = None
+            query_started = time.monotonic()
+            for attempt in range(2):
+                try:
+                    backend_results = list(
+                        DDGS().text(
+                            query,
+                            region=region,
+                            max_results=max_results,
+                            backend=backend,
+                        )
+                    )
+                    break
+                except Exception as exc:
+                    if attempt == 1:
+                        log(f"{backend} search failed for {query!r}: {exc}")
+                    else:
+                        log(
+                            f"{backend} search retry for {query!r} after "
+                            f"{type(exc).__name__}: {exc}"
+                        )
+                        time.sleep(1.5)
+            if backend_results is None:
+                continue
+
+            added_for_query = 0
+            for result in backend_results:
+                href = str(result.get("href") or "").strip()
+                parsed = urlparse(href)
+                if parsed.scheme not in ("http", "https") or not parsed.netloc:
+                    continue
+                canonical = (
+                    f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
+                    f"{parsed.path.rstrip('/') or '/'}"
+                )
+                if canonical in seen_urls:
+                    continue
+                seen_urls.add(canonical)
+                added_for_query += 1
+                results.append({
+                    "title": str(result.get("title") or "")[:240],
+                    "snippet": str(result.get("body") or result.get("snippet") or "")[:500],
+                    "url": href,
+                    "query": query,
+                    "backend": backend,
+                })
+                if len(results) >= max_total_results:
+                    log(
+                        f"Search outcome backend={backend} query={query!r} "
+                        f"results={len(backend_results)} new_urls={added_for_query} "
+                        f"elapsed={time.monotonic() - query_started:.1f}s"
+                    )
+                    log(f"Reached result context cap ({max_total_results})")
+                    return results
+            log(
+                f"Search outcome backend={backend} query={query!r} "
+                f"results={len(backend_results)} new_urls={added_for_query} "
+                f"elapsed={time.monotonic() - query_started:.1f}s"
+            )
+            time.sleep(0.4)
+    return results
+
+
+def validate_employer_candidates(
+    candidates: List[dict],
+    results: List[EmployerSearchResult],
+    allowed_locations: Optional[List[str]] = None,
+) -> EmployerCandidateValidation:
+    """Keep only distinct, source-backed direct employer sites."""
+    result_by_url = {
+        str(item.get("url") or ""): item
+        for item in results
+        if item.get("url")
+    }
+    accepted: List[EmployerCandidate] = []
+    rejected: Dict[str, int] = {}
+    seen_domains: set[str] = set()
+    generic_name_tokens = {
+        "company", "group", "holdings", "inc", "corp", "corporation", "limited", "ltd",
+        "the", "and", "of", "for", "canada", "global", "international",
+    }
+
+    def reject(reason: str) -> None:
+        rejected[reason] = rejected.get(reason, 0) + 1
+
+    for candidate in candidates:
+        if not isinstance(candidate, dict):
+            reject("invalid candidate shape")
+            continue
+        company = " ".join(str(candidate.get("company") or "").split()).strip()
+        website_url = str(candidate.get("website_url") or "").strip()
+        evidence_url = str(candidate.get("evidence_url") or "").strip()
+        if not company or website_url not in result_by_url or evidence_url not in result_by_url:
+            reject("missing or unsupported source URL")
+            continue
+        if is_blocked_domain(website_url):
+            reject("blocked or directory domain")
+            continue
+
+        website_result = result_by_url[website_url]
+        title = str(website_result.get("title") or "")
+        title_lower = title.lower()
+        if any(keyword in title_lower for keyword in LISTICLE_KEYWORDS):
+            reject("listicle or article result")
+            continue
+
+        parsed = urlparse(website_url)
+        domain = normalize_domain(parsed.netloc)
+        company_tokens = {
+            token.lower()
+            for token in re.findall(r"[a-zA-Z0-9]{3,}", company)
+            if token.lower() not in generic_name_tokens
+        }
+        source_text = " ".join([
+            title,
+            str(website_result.get("snippet") or ""),
+            domain.replace(".", " "),
+        ]).lower()
+        if not company_tokens or not any(token in source_text for token in company_tokens):
+            reject("company name not supported by result")
+            continue
+
+        location = " ".join(str(candidate.get("location") or "").split()).strip()
+        if allowed_locations:
+            allowed = [
+                str(value).strip().casefold()
+                for value in allowed_locations
+                if str(value).strip()
+            ]
+            if location and allowed and not any(value in location.casefold() for value in allowed):
+                reject("candidate location outside search scope")
+                continue
+            if not location and allowed:
+                location = str(allowed_locations[0]).strip()
+        if domain in seen_domains:
+            reject("duplicate company domain")
+            continue
+        seen_domains.add(domain)
+
+        terms = candidate.get("contact_search_terms") or []
+        if isinstance(terms, str):
+            terms = [terms]
+        accepted.append({
+            "company": company,
+            "website_url": website_url,
+            "industry": str(candidate.get("industry") or "").strip(),
+            "location": location,
+            "fit_reason": str(candidate.get("fit_reason") or "").strip(),
+            "hiring_evidence": str(candidate.get("hiring_evidence") or "").strip(),
+            "evidence_url": evidence_url,
+            "contact_search_terms": [
+                " ".join(str(term).split()).strip()
+                for term in terms[:6]
+                if str(term).strip()
+            ],
+        })
+    return {"accepted": accepted, "rejected": rejected}
+
+
 def get_country(url: str) -> str:
     netloc = urlparse(url).netloc.lower()
     for tld, country in TLD_COUNTRY_MAP.items():
@@ -582,10 +873,14 @@ def fetch_page(url: str, timeout: int = 12) -> Optional[BeautifulSoup]:
     return None
 
 
-def scrape_company_url(url: str, debug_fn: Optional[Callable[[str], None]] = None) -> List[dict]:
+def scrape_company_url(
+    url: str,
+    debug_fn: Optional[Callable[[str], None]] = None,
+    contact_search_terms: Optional[List[str]] = None,
+) -> List[dict]:
     """
     Scrape a single company URL.
-    Tries main page first, then up to 4 contact/about/careers sub-pages.
+    Tries main page first, then up to 7 contact/about/careers sub-pages.
     Returns up to 3 lead dicts (best-scored emails).
     """
     log = debug_fn or (lambda _: None)
@@ -603,16 +898,27 @@ def scrape_company_url(url: str, debug_fn: Optional[Callable[[str], None]] = Non
     page_context = extract_page_context(soup)
     email_data = extract_emails_from_page(soup, url)
 
-    if not email_data:
-        log(f"  ↳ No emails on main page – checking sub-pages for {company_name}…")
+    has_company_person_email = any(
+        item["email_type"] == "person" and email_matches_site(item["email"], url)
+        for item in email_data
+    )
+    if not has_company_person_email:
+        log(f"  ↳ No personal email on main page – checking sub-pages for {company_name}…")
         visited: set = {url}
         candidate_urls: List[str] = []
+        contact_keywords = list(CONTACT_PAGE_KEYWORDS)
+        if contact_search_terms:
+            contact_keywords.extend(
+                " ".join(str(term).lower().split()).strip()
+                for term in contact_search_terms
+                if str(term).strip()
+            )
 
         for a in soup.find_all("a", href=True):
             href_raw = a["href"]
             href_lo = href_raw.lower()
             text_lo = a.get_text(" ", strip=True).lower()
-            if not any(kw in href_lo or kw in text_lo for kw in CONTACT_PAGE_KEYWORDS):
+            if not any(kw in href_lo or kw in text_lo for kw in contact_keywords):
                 continue
             sub_url = urljoin(url, href_raw)
             if urlparse(sub_url).netloc != urlparse(url).netloc:
@@ -622,6 +928,11 @@ def scrape_company_url(url: str, debug_fn: Optional[Callable[[str], None]] = Non
         for path in ["/contact", "/contact-us", "/about", "/about-us",
                      "/careers", "/jobs", "/team", "/company"]:
             candidate_urls.append(urljoin(url, path))
+        if contact_search_terms:
+            for term in contact_search_terms[:6]:
+                slug = re.sub(r"[^a-z0-9]+", "-", str(term).lower()).strip("-")
+                if slug:
+                    candidate_urls.append(urljoin(url, f"/{slug}"))
 
         for sub_url in candidate_urls:
             if sub_url in visited:
@@ -656,7 +967,7 @@ def scrape_company_url(url: str, debug_fn: Optional[Callable[[str], None]] = Non
         if not email_matches_site(ed["email"], url):
             log(f"  ⏭️  Skipping {ed['email']} — domain doesn't match site ({website})")
             continue
-        leads.append({
+        lead = {
             "Select": False,
             "Company": company_name,
             "Website": website,
@@ -666,7 +977,15 @@ def scrape_company_url(url: str, debug_fn: Optional[Callable[[str], None]] = Non
             "Country": country,
             "Status": "Pending",
             "page_context": page_context,
-        })
+        }
+        existing = next(
+            (item for item in leads if item["Email"] == ed["email"]),
+            None,
+        )
+        if existing is None:
+            leads.append(lead)
+        elif lead["Score"] > existing["Score"]:
+            leads[leads.index(existing)] = lead
 
     leads.sort(key=lambda x: -x["Score"])
     seen_types: set = set()
@@ -694,7 +1013,7 @@ def search_and_scrape(
         log("⚠️ No search queries generated — fill in your field/role.")
         return []
 
-    backends = ["duckduckgo", "google", "bing"]
+    backends = [DEFAULT_SEARCH_BACKEND]
 
     urls_seen: set = set()
     all_urls: List[str] = []

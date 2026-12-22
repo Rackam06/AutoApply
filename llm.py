@@ -8,13 +8,14 @@ import os
 import re
 import time
 from dataclasses import dataclass
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import requests
 from dotenv import load_dotenv
 
 from cv_utils import build_cv_text_for_llm
 from db import profile_full_name, profile_signature_block
+from scraper import EmployerSearchBrief, EmployerSearchResult
 
 load_dotenv()
 
@@ -33,6 +34,7 @@ CLASSIFY_NUM_PREDICT = 96
 DRAFT_NUM_PREDICT = 350
 REVIEW_NUM_PREDICT = 400
 PLAN_NUM_PREDICT = 500
+DISCOVER_NUM_PREDICT = 1400
 PLAN_CV_CHARS = 1600
 
 TASK_GENERATION_DEFAULTS = {
@@ -40,6 +42,7 @@ TASK_GENERATION_DEFAULTS = {
     "draft": (DRAFT_NUM_PREDICT, 0.3),
     "review": (REVIEW_NUM_PREDICT, 0.2),
     "plan": (PLAN_NUM_PREDICT, 0.4),
+    "discover": (DISCOVER_NUM_PREDICT, 0.1),
 }
 
 
@@ -95,14 +98,17 @@ def _task_config(task: str) -> OllamaTaskConfig:
     return OllamaTaskConfig(
         model=os.getenv(f"{prefix}_MODEL", "").strip() or OLLAMA_MODEL,
         think=_env_bool(f"{prefix}_THINK", False),
-        num_ctx=_env_positive_int(f"{prefix}_NUM_CTX", 2048),
+        num_ctx=_env_positive_int(
+            f"{prefix}_NUM_CTX", 8192 if task == "discover" else 2048
+        ),
         num_predict=_env_positive_int(f"{prefix}_NUM_PREDICT", default_num_predict),
         temperature=_env_temperature(f"{prefix}_TEMPERATURE", default_temperature),
     )
 
 
 OLLAMA_TASK_CONFIG = {
-    task: _task_config(task) for task in ("classify", "draft", "review", "plan")
+    task: _task_config(task)
+    for task in ("classify", "draft", "review", "plan", "discover")
 }
 
 VALID_APP_TYPES = ("Internship", "Full-time job", "Spontaneous application")
@@ -504,30 +510,39 @@ def suggest_search_plan(
         )
 
     system = (
-        "You are a career search strategist. Given an applicant bio and CV highlights, "
-        "propose a diversified set of COMPANY-DISCOVERY ANGLES for direct email outreach. "
-        "We do NOT search job boards (LinkedIn, Indeed) — we want real company websites "
-        "whose domain works on the field, then we crawl their contact/team pages for "
-        "personal emails we can actually talk to.\n\n"
+        "You are a career-search strategist. Find job functions this applicant can "
+        "perform and the kinds of employers across different industries that need "
+        "those functions. Do not assume they only want to work for companies whose "
+        "main business is their specialty; for example, a data scientist may fit "
+        "retail, logistics, manufacturing, finance, or other relevant employers. "
+        "This stage plans searches; it does not invent or name employers.\n\n"
         "Respond with JSON only:\n"
         "{\n"
         '  "summary": "1-2 sentence overview of this candidates positioning",\n'
         '  "searches": [\n'
         "    {\n"
-        '      "field": "domain/industry phrase (2-4 words, e.g. FinTech, Artificial Intelligence, Biotech, Cybersecurity)",\n'
+        '      "field": "short job-function / capability focus",\n'
+        '      "functions": ["specific job functions the applicant can perform"],\n'
+        '      "industries": ["distinct employer industries that may need those functions"],\n'
+        '      "keywords": ["skills or role terms useful in employer searches"],\n'
         '      "app_type": "Internship" | "Full-time job" | "Spontaneous application",\n'
         '      "location": "" or city if strongly implied (e.g. Montreal, Paris, Toronto),\n'
+        '      "location_variants": ["city", "metro area", "country"],\n'
         '      "remote": true|false,\n'
-        '      "why": "one sentence tying this field+city angle to their experience"\n'
+        '      "why": "one sentence tying these functions and industries to their experience"\n'
         "    }\n"
         "  ]\n"
         "}\n\n"
         "Rules:\n"
         "- Return 4 to 6 searches, ranked best-first.\n"
-        "- field is the DOMAIN/INDUSTRY, not a job title (e.g. 'FinTech', not 'Quantitative Analyst').\n"
+        "- Prioritize transferable functions and include several employer industries per search.\n"
+        "- Do not make every industry a specialist in the applicant's field.\n"
+        "- Include industries only where the applicant's documented skills have a credible use.\n"
+        "- Keep functions, industries, keywords, and location_variants concise (at most 4 each).\n"
         "- If a requested city is provided, use that exact city for every search; do not substitute another city.\n"
-        "- location is a city when the profile implies one; we will find companies in that city.\n"
-        "- Diversify across industries and cities where their background applies.\n"
+        "- If a city is requested, location_variants must include that exact city, its metro area, and its country; keep the exact city first.\n"
+        "- Without a requested city, use the location implied by the profile, if any.\n"
+        "- Diversify across functions and industries where their background applies.\n"
         "- Prefer Spontaneous application (we email companies directly, not posted roles).\n"
         "- Set remote=true only when they are clearly location-flexible.\n"
         "- Do not invent employers or degrees not in the profile."
@@ -548,6 +563,23 @@ def suggest_search_plan(
     raw_searches = result.get("searches") or []
     if isinstance(raw_searches, dict):
         raw_searches = list(raw_searches.values())
+
+    def string_list(value: Any, limit: int = 4) -> List[str]:
+        if isinstance(value, str):
+            value = [value]
+        if not isinstance(value, list):
+            return []
+        output: List[str] = []
+        seen: set[str] = set()
+        for entry in value:
+            text = " ".join(str(entry or "").split()).strip()
+            key = text.casefold()
+            if text and key not in seen:
+                seen.add(key)
+                output.append(text)
+            if len(output) >= limit:
+                break
+        return output
 
     searches: list[Dict[str, Any]] = []
     seen_fields: set[str] = set()
@@ -579,10 +611,29 @@ def suggest_search_plan(
         else:
             remote = bool(remote) if remote is not None else True
 
+        location = str(item.get("location") or "").strip()
+        locations = string_list(item.get("location_variants"), limit=4)
+        if requested_city:
+            locations = [requested_city] + [
+                value for value in locations
+                if value.casefold() != requested_city.casefold()
+            ]
+            location = requested_city
+        elif not locations and location:
+            locations = [location]
+
+        functions = string_list(item.get("functions"), limit=4)
+        if not functions:
+            functions = [field]
+
         searches.append({
             "field": field,
+            "functions": functions,
+            "industries": string_list(item.get("industries"), limit=4),
+            "keywords": string_list(item.get("keywords"), limit=4),
             "app_type": app_type,
-            "location": str(item.get("location") or "").strip(),
+            "location": location,
+            "location_variants": locations,
             "remote": remote,
             "why": str(item.get("why") or "").strip(),
         })
@@ -596,3 +647,63 @@ def suggest_search_plan(
         "summary": str(result.get("summary") or "").strip(),
         "searches": searches,
     }
+
+
+def discover_employers(
+    profile: Dict[str, str],
+    search: EmployerSearchBrief,
+    search_results: List[EmployerSearchResult],
+) -> list[Dict[str, Any]]:
+    """Rank employer candidates from web results; candidates must cite result URLs."""
+    if not search_results:
+        return []
+
+    bio = (profile.get("bio") or "")[:BIO_CHARS]
+    cv = build_cv_text_for_llm(profile)[:CV_CHARS]
+    compact_results = [
+        {
+            "title": item.get("title", ""),
+            "snippet": (item.get("snippet") or "")[:400],
+            "url": item.get("url", ""),
+            "query": item.get("query", ""),
+            "backend": item.get("backend", ""),
+        }
+        for item in search_results[:36]
+    ]
+    system = (
+        "You are an evidence-grounded employer discovery analyst. Select real "
+        "employer companies across industries that could use the applicant's "
+        "documented job functions. Do not restrict results to businesses whose "
+        "main product is the applicant's specialty. The supplied web results "
+        "are the only evidence: do not invent companies, domains, hiring claims, "
+        "or source URLs. Do not return newspapers, rankings, directories, job "
+        "boards, schools, training academies, or other intermediaries as employers. "
+        "Only return a candidate when one supplied result appears to be that "
+        "company's own website. `website_url` and `evidence_url` must be copied "
+        "exactly from the supplied result URLs. Do not claim active hiring unless "
+        "the result snippet supports it; otherwise state that no explicit hiring "
+        "evidence was found and explain the plausible skills fit.\n\n"
+        "Return JSON only with this shape:\n"
+        '{"employers":[{"company":"...","website_url":"exact result URL",'
+        '"industry":"...","location":"...","fit_reason":"...","hiring_evidence":"...",'
+        '"evidence_url":"exact result URL",'
+        '"contact_search_terms":["contact","careers","people team"]}]}\n'
+        "Return at most 8 employers. Contact search terms should be short link-label "
+        "or page-path clues useful for finding the company's own contact/team pages."
+    )
+    user = (
+        f"Applicant bio:\n{bio or '(empty)'}\n\n"
+        f"CV highlights:\n{cv or '(empty)'}\n\n"
+        f"Search brief:\n{json.dumps(search, ensure_ascii=False)}\n\n"
+        f"Web results:\n{json.dumps(compact_results, ensure_ascii=False)}"
+    )
+    result = _chat_json(
+        system,
+        user,
+        task="discover",
+        label="employer_discovery",
+    )
+    employers = result.get("employers") or []
+    if not isinstance(employers, list):
+        return []
+    return [candidate for candidate in employers[:8] if isinstance(candidate, dict)]
