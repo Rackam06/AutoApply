@@ -187,7 +187,14 @@ soon as each company is scraped, before any LLM drafting. If the worker is
 interrupted, those rows remain visible and an undrafted row can be resumed when
 the scraper finds that lead again.
 
-The worker **never** sends mail. Sending is always a manual click.
+The worker **never** sends mail. Sending is always a manual click. In the
+dashboard, **Queue & Send** first persists selected drafts in the **To Be Sent**
+list, then processes that queue one email at a time using the configured delay.
+The visible queue shrinks after each successful send. If the daily cap is
+reached, remaining queued emails stay available to send later; failed sends
+return to Ready to Send. If the dashboard stops during an in-flight send, check
+your mail provider's Sent folder before using the explicit recovery control,
+since delivery may have succeeded even if the dashboard did not record it.
 
 ---
 

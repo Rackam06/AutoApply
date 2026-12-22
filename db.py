@@ -25,6 +25,7 @@ CREATE TABLE IF NOT EXISTS leads (
     draft_status TEXT DEFAULT 'none',
     self_review_notes TEXT,
     status TEXT DEFAULT 'pending',
+    queued_at TEXT,
     created_at TEXT,
     sent_at TEXT
 );
@@ -63,6 +64,12 @@ def _migrate_profile_schema(conn: sqlite3.Connection) -> None:
             conn.execute(f"ALTER TABLE profile ADD COLUMN {col} TEXT DEFAULT ''")
 
 
+def _migrate_leads_schema(conn: sqlite3.Connection) -> None:
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(leads)").fetchall()}
+    if "queued_at" not in cols:
+        conn.execute("ALTER TABLE leads ADD COLUMN queued_at TEXT")
+
+
 def _now_iso() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
 
@@ -74,6 +81,7 @@ def get_connection(db_path: Optional[str] = None) -> sqlite3.Connection:
     conn.execute("PRAGMA journal_mode=WAL")
     conn.executescript(_SCHEMA)
     _migrate_profile_schema(conn)
+    _migrate_leads_schema(conn)
     conn.commit()
     return conn
 
@@ -214,7 +222,7 @@ def update_lead(lead_id: int, conn: Optional[sqlite3.Connection] = None, **field
         allowed = {
             "company", "website", "email", "email_type", "score", "country",
             "page_context", "contact_quality", "draft_subject", "draft_body",
-            "draft_status", "self_review_notes", "status", "sent_at",
+            "draft_status", "self_review_notes", "status", "queued_at", "sent_at",
         }
         sets = []
         values = []

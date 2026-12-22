@@ -4,9 +4,7 @@ Scrape company emails, score them, draft with local LLM, and send applications.
 """
 
 import os
-import random
 import smtplib
-import time
 from datetime import datetime, timezone
 from email.mime.application import MIMEApplication
 from email.mime.multipart import MIMEMultipart
@@ -18,6 +16,7 @@ import streamlit as st
 from dotenv import load_dotenv
 
 import db
+import email_queue
 from cv_utils import (
     build_cv_text_for_llm,
     cv_file_status,
@@ -245,6 +244,24 @@ st.set_page_config(page_title="AutoApply", page_icon="🚀", layout="wide")
 st.title("🚀 AutoApply – Smart Lead Finder")
 st.caption("Find real company emails, draft with local LLM, and send personalised applications.")
 
+send_batch_notice = st.session_state.pop("send_batch_notice", None)
+if send_batch_notice:
+    if send_batch_notice["sent_count"]:
+        st.success(f"Batch complete: {send_batch_notice['sent_count']} email(s) sent.")
+    if send_batch_notice["failed"]:
+        st.warning(
+            f"{len(send_batch_notice['failed'])} email(s) failed and returned to Ready to Send."
+        )
+        for failure in send_batch_notice["failed"]:
+            st.error(
+                f"{failure['company']} ({failure['email']}): {failure['error']}"
+            )
+    if send_batch_notice["remaining_count"]:
+        st.warning(
+            f"{send_batch_notice['remaining_count']} email(s) remain queued. "
+            "The daily sending cap may have been reached; resume the queue later."
+        )
+
 # ══ 0. PROFILE ═══════════════════════════════════════════════════════════════
 
 st.subheader("👤 Your Profile")
@@ -470,7 +487,13 @@ st.markdown("---")
 m1, m2, m3, m4, m5, m6 = st.columns(6)
 m1.metric("Ready to Send", db.count_leads(draft_status="ready_to_send"))
 m2.metric("Flagged", db.count_leads(draft_status="flagged"))
-m3.metric("Pending Send", db.count_leads(draft_status="ready_to_send", status="pending"))
+m3.metric(
+    "Pending Send",
+    sum(
+        db.count_leads(draft_status="ready_to_send", status=status)
+        for status in ("pending", "queued", "sending")
+    ),
+)
 m4.metric("Sent Today", _today_sent_count())
 m5.metric("Pending Drafts", db.count_leads(draft_status="none"))
 m6.metric("Total in DB", db.count_leads())
@@ -630,6 +653,66 @@ if ba3.button("🧹 Remove Blocked Domains"):
 st.markdown("---")
 st.subheader("📧 Email Operations")
 
+# The queue is persisted in SQLite so it remains visible if the dashboard reruns.
+queued_leads = email_queue.get_send_queue()
+with st.expander(f"📨 To Be Sent ({len(queued_leads)})", expanded=bool(queued_leads)):
+    queue_table_view = st.empty()
+
+    def show_queue(rows: List[dict]) -> None:
+        if rows:
+            queue_table_view.dataframe(
+                pd.DataFrame([
+                    {
+                        "Status": {
+                            "queued": "To be sent",
+                            "sending": "Sending",
+                        }.get(lead.get("status", ""), lead.get("status", "")),
+                        "Company": lead.get("company", ""),
+                        "Email": lead.get("email", ""),
+                        "Subject": lead.get("draft_subject", ""),
+                    }
+                    for lead in rows
+                ]),
+                hide_index=True,
+                width="stretch",
+            )
+        else:
+            queue_table_view.caption("No emails are waiting in the send queue.")
+
+    show_queue(queued_leads)
+    queued_only = [lead for lead in queued_leads if lead.get("status") == "queued"]
+    interrupted = [lead for lead in queued_leads if lead.get("status") == "sending"]
+    queue_action_cols = st.columns(2)
+    if queue_action_cols[0].button(
+        "Cancel queued emails",
+        disabled=not queued_only,
+        key="cancel_send_queue",
+    ):
+        cancelled = email_queue.cancel_queued_leads()
+        st.success(f"Returned {cancelled} email(s) to Ready to Send.")
+        st.rerun()
+
+    if interrupted:
+        st.warning(
+            "A send was interrupted while in progress. Check your email Sent folder "
+            "before retrying it; the delivery result may be unknown."
+        )
+        confirm_recovery = st.checkbox(
+            "I checked Sent and want interrupted sends returned to Ready to Send",
+            key="confirm_interrupted_send_recovery",
+        )
+        if queue_action_cols[1].button(
+            "Recover interrupted sends",
+            disabled=not confirm_recovery,
+            key="recover_interrupted_sends",
+        ):
+            recovered = email_queue.recover_interrupted_sends()
+            st.warning(
+                f"Returned {recovered} interrupted email(s) as Failed. "
+                "Select them again only if they were not delivered."
+            )
+            st.rerun()
+
 # Use live editor checkboxes when available (avoids lost selection on Send click)
 selected_rows = selected_ready_rows(ready_df, edited_ready)
 selected_count = len(selected_rows)
@@ -640,7 +723,7 @@ delay_sec = st.slider(
     max_value=300,
     value=60,
     step=10,
-    help="Wait this long between real sends (plus a little random jitter). "
+    help="Wait exactly this long between queued send attempts. "
          "Minimum 30s — safer for Gmail rate limits when sending a batch.",
 )
 st.caption(
@@ -663,11 +746,16 @@ preview_clicked = btn_c1.button(
     disabled=selected_count == 0,
     use_container_width=True,
 )
-send_clicked = btn_c2.button(
-    f"📤 Send {selected_count} selected",
+queued_count = len(email_queue.get_send_queue(include_sending=False))
+send_selected_clicked = btn_c2.button(
+    f"📤 Queue & Send {selected_count} selected",
     type="primary",
     disabled=selected_count == 0 or not creds_ok,
     use_container_width=True,
+)
+resume_queue_clicked = st.button(
+    f"Send remaining queued ({queued_count})",
+    disabled=queued_count == 0 or not creds_ok,
 )
 
 if preview_clicked and selected_count > 0:
@@ -679,71 +767,70 @@ if preview_clicked and selected_count > 0:
         with st.expander(f"📬 Preview: {row['Email']}", expanded=True):
             st.text(f"To: {row['Email']}\nSubject: {subj}\n\n{body}")
 
-if send_clicked and selected_count == 0:
-    st.error("No rows selected — check the Select boxes in Ready to Send, then click Send again.")
-
-if send_clicked and selected_count > 0:
+if send_selected_clicked or resume_queue_clicked:
     if not creds_ok:
         st.error("Cannot send — email credentials missing in `.env`.")
     else:
-        sent_today = _today_sent_count()
-        progress = st.progress(0)
-        status_line = st.empty()
-        success_count = 0
-        failures: List[str] = []
-
-        for i, (_, row) in enumerate(selected_rows.iterrows()):
-            if sent_today + success_count >= DAILY_EMAIL_CAP:
-                st.warning(f"Daily cap of {DAILY_EMAIL_CAP} reached — stopping batch.")
-                break
-
-            subj = str(row.get("Draft Subject") or "")
-            body = str(row.get("Draft Body") or "")
-            if not subj or not body:
-                subj, body = get_email_content(str(row["Company"]), str(row["Country"]))
-
-            attach = cv_for_country(profile, str(row.get("Country", "")))
-            lead_id = int(row.get("id") or 0)
-
-            status_line.info(f"Sending {i + 1}/{selected_count} → {row['Email']} …")
-            ok, err = send_email(str(row["Email"]), subj, body, attachment_path=attach)
-            if ok:
-                now = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
-                db.update_lead(lead_id, status="sent", sent_at=now, self_review_notes=None)
-                selections = get_selection_state()
+        if send_selected_clicked:
+            selected_ids = [
+                int(row["id"])
+                for _, row in selected_rows.iterrows()
+                if row.get("id")
+            ]
+            newly_queued = email_queue.enqueue_ready_leads(selected_ids)
+            selections = get_selection_state()
+            for lead_id in selected_ids:
                 selections[lead_id] = False
-                st.session_state.selections = selections
-                st.toast(f"✅ Sent to {row['Company']}")
-                success_count += 1
-            else:
-                db.update_lead(
-                    lead_id,
-                    status="failed",
-                    self_review_notes=f"Send failed: {err}",
+            st.session_state.selections = selections
+            if not newly_queued and not queued_count:
+                st.warning("No selected rows were eligible to queue.")
+
+        queue = email_queue.get_send_queue(include_sending=False)
+        if queue:
+            total_queued = len(queue)
+            progress = st.progress(0)
+            status_line = st.empty()
+
+            def send_queued_lead(lead: dict) -> Tuple[bool, Optional[str]]:
+                subject = str(lead.get("draft_subject") or "")
+                body = str(lead.get("draft_body") or "")
+                if not subject or not body:
+                    subject, body = get_email_content(
+                        str(lead.get("company") or ""),
+                        str(lead.get("country") or ""),
+                    )
+                attachment = cv_for_country(profile, str(lead.get("country") or ""))
+                return send_email(
+                    str(lead.get("email") or ""),
+                    subject,
+                    body,
+                    attachment_path=attachment,
                 )
-                failures.append(f"{row['Email']}: {err}")
-                st.error(f"❌ Failed to send to **{row['Company']}** (`{row['Email']}`):\n\n{err}")
 
-            progress.progress((i + 1) / selected_count)
+            def update_queue_progress(message: str, remaining: List[dict]) -> None:
+                status_line.info(message)
+                show_queue(remaining)
+                progress.progress(max(0.0, min(1.0, (total_queued - len(remaining)) / total_queued)))
 
-            if i < selected_count - 1 and sent_today + success_count < DAILY_EMAIL_CAP:
-                wait = delay_sec + random.uniform(0, delay_sec * 0.5)
-                status_line.info(
-                    f"Waiting {wait:.0f}s before next email "
-                    f"({i + 2}/{selected_count})…"
-                )
-                time.sleep(wait)
-
-        status_line.empty()
-        if success_count:
-            st.success(f"Batch done – {success_count} sent.")
-        if failures:
-            st.warning(
-                f"{len(failures)} failed. They stay in Ready to Send with status **Failed** "
-                "so you can fix credentials and retry."
+            result = email_queue.process_send_queue(
+                send_queued_lead,
+                delay_seconds=delay_sec,
+                sent_today=_today_sent_count(),
+                daily_cap=DAILY_EMAIL_CAP,
+                on_progress=update_queue_progress,
             )
-            # Do NOT rerun immediately — keep errors visible
-        elif success_count:
+            st.session_state.send_batch_notice = {
+                "sent_count": len(result["sent"]),
+                "failed": [
+                    {
+                        "company": failure["lead"].get("company", ""),
+                        "email": failure["lead"].get("email", ""),
+                        "error": failure["error"],
+                    }
+                    for failure in result["failed"]
+                ],
+                "remaining_count": len(result["remaining"]),
+            }
             st.rerun()
 
 # ══ 7. TEMPLATE PREVIEW (read-only) ═══════════════════════════════════════════
